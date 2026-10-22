@@ -345,6 +345,8 @@ systemctl --user daemon-reload
 
 MCP 提供 `update_check(force=false, max_age_seconds=86400, timeout=10)` 和 `update_plan`（相同参数）。前者通过公开 GitHub HTTPS API 比较本地提交与上游 `main`，后者返回带 `argv`、`cwd` 的有序命令，不直接执行更新。当前版本号可能不变，因此以提交而非版本号判断更新。检查结果保存在指定状态目录的 `update-check.json`，默认一天复用；服务启动不主动联网。MCP 会向客户端提供会话检查指引，实际提示依赖 agent 调用工具，不是桌面推送通知。
 
+更新查询使用轻量引用及不附带文件差异的分页比较，每个响应最多读取 1 MiB。失败时 `update_available=null`；按 `error_code`、`retryable` 和 `suggested_action` 处理，限流时遵守 `retry_after_seconds`。响应过大或格式错误不能靠反复重试解决。`last_successful_check` 只是带时间、`stale=true` 和 `same_installation` 标记的旧证据，不代表本次已验证或已是最新；失败不覆盖原成功缓存。计划同时提供文字 `blockers` 和结构化 `blocker_details`。
+
 ```bash
 /ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/clusters.toml --state-dir /ABS/HPC_MCP/state update-check
 /ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/clusters.toml --state-dir /ABS/HPC_MCP/state update-plan --force

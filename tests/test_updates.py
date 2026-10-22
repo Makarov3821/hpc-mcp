@@ -11,6 +11,10 @@ from unittest.mock import Mock, patch
 from hpc_mcp.updates import REPOSITORY, UpdateService, installation
 
 
+def reference(commit):
+    return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": commit}}
+
+
 class UpdateTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -26,7 +30,8 @@ class UpdateTests(unittest.TestCase):
 
     def remote(self, status="ahead"):
         return patch("hpc_mcp.updates._request", side_effect=[
-            {"sha": "b" * 40}, {"status": status}])
+            reference("b" * 40),
+            {"status": status, "base_commit": {"sha": self.local["commit"]}}])
 
     def test_cache_and_force_and_changed_commit(self):
         with self.remote() as request:
@@ -44,7 +49,9 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(request.call_count, 2)
         self.local["commit"] = "c" * 40
         with self.remote() as request:
-            self.assertFalse(self.updates.check()["cached"])
+            changed = self.updates.check()
+            self.assertTrue(changed["ok"])
+            self.assertFalse(changed["cached"])
             self.assertEqual(request.call_count, 2)
 
     def test_offline_is_unknown_and_does_not_replace_good_cache(self):
@@ -56,6 +63,10 @@ class UpdateTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIsNone(result["update_available"])
         self.assertEqual(original, self.updates.cache.read_bytes())
+        self.assertEqual(result["error_code"], "upstream_network_error")
+        self.assertTrue(result["last_successful_check"]["stale"])
+        self.assertTrue(result["last_successful_check"]["same_installation"])
+        self.assertEqual(result["last_successful_check"]["latest_commit"], "b" * 40)
 
     def test_pinned_plan_does_not_execute_commands_or_touch_job_data(self):
         self.updates.root.mkdir()
@@ -90,6 +101,8 @@ class UpdateTests(unittest.TestCase):
                 plan = self.updates.plan(force=True)
             self.assertFalse(plan["ok"])
             self.assertEqual(plan["commands"], [])
+            code = "local_history_ahead" if status == "behind" else "history_diverged"
+            self.assertIn(code, [item["error_code"] for item in plan["blocker_details"]])
 
     def test_live_coordinator_blocks_upgrades_until_stopped(self):
         from hpc_mcp.jobs import JobService
@@ -107,12 +120,12 @@ class UpdateTests(unittest.TestCase):
             self.assertTrue(self.updates.plan(force=True)['ok'])
 
     def test_identical_and_invalid_network_response(self):
-        with patch("hpc_mcp.updates._request", return_value={"sha": "a" * 40}):
+        with patch("hpc_mcp.updates._request", return_value=reference("a" * 40)):
             result = self.updates.plan()
         self.assertTrue(result["ok"])
         self.assertFalse(result["check"]["update_available"])
         self.assertEqual(result["commands"], [])
-        with patch("hpc_mcp.updates._request", return_value={"sha": "main;bad"}):
+        with patch("hpc_mcp.updates._request", return_value=reference("main;bad")):
             self.assertFalse(self.updates.check(force=True)["ok"])
 
     def test_controls_and_corrupt_cache(self):

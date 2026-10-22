@@ -7,7 +7,7 @@ from dataclasses import asdict
 from typing import Any, Literal
 from .scripts import Resources, script_generate as generate_script
 from .templates import TemplateService
-from .updates import UpdateService
+from .updates import MAX_RESPONSE_BYTES, UpdateService
 from .gaussian import GaussianService
 from .monitor import MonitorService, MonitorSettings, cleanup_from
 from .profiles import ProfileService
@@ -780,7 +780,10 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """Check official upstream once at session start and tell the user if an update exists.
 
         HTTPS GitHub check, cached for max_age_seconds (0..604800); timeout 1..60 per request.
-        Offline results are unknown. No installation changes. force bypasses cache.
+        Failures are unknown: inspect error_code, retryable and suggested_action; honor
+        retry_after_seconds for rate limits. last_successful_check is stale evidence only.
+        Reads lightweight metadata, with at most 1 MiB per response. No installation or
+        task changes; successful checks may write the local cache. force bypasses cache.
         """
         return updates.check(force, max_age_seconds, timeout)
 
@@ -790,7 +793,9 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """Return pinned fast-forward Git/pip commands for a clean official main checkout.
 
         Run commands externally in order after stopping the MCP connection; stop on failure.
-        Never executes the plan. Restart with the same config/state paths afterwards.
+        Never executes the plan. blocker_details provides structured reasons alongside
+        blockers; do not treat all upstream failures as offline. Restart with the same
+        config/state paths afterwards.
         """
         return updates.plan(force, max_age_seconds, timeout)
 
@@ -912,7 +917,14 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
                 "template_parameter_types": ["string", "integer", "boolean"],
                 "updates": {"cached_check": updates.cached(), "check_tool": "update_check",
                             "plan_tool": "update_plan", "max_age_seconds": 86400,
-                            "timeout": 10, "force": False},
+                            "timeout": 10, "force": False,
+                            "max_response_bytes": MAX_RESPONSE_BYTES,
+                            "query_strategy": "lightweight_ref_and_nonfirst_page_comparison",
+                            "error_fields": ["error_code", "message", "retryable",
+                                             "suggested_action", "http_status",
+                                             "retry_after_seconds"],
+                            "failed_check_status": "unknown",
+                            "last_successful_check": "stale evidence only; may describe a different local commit"},
                 "config_path": str(config.path) if config else None}
 
     @server.tool()

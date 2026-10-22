@@ -312,8 +312,10 @@ CLI：monitor-watch RUN_ID... [--no-auto-sync] [--sync-options JSON] [--cleanup-
 
 ## 更新检查与安装维护
 
-- `update_check(force=false, max_age_seconds=86400, timeout=10)`：每个新会话调用一次，向用户报告可用更新。公开 HTTPS API 比较本地提交和官方仓库 main；不访问 SSH。`force` 跳过缓存，缓存最长 604800 秒，0 禁用复用；每次请求超时 1..60 秒，最多两个请求。GitHub 限流或离线返回 `ok=false`、`update_available=null`，不覆盖上次成功缓存。
-- `update_plan` 接受同样参数，重新读取本地 Git 状态后返回 `check`、`blockers`、`commands`、`restart_required`。每条命令包含 `argv`（优先使用）、`cwd` 和供人阅读的 `display`。只为干净的官方 main editable/source 安装生成固定提交的快进方案，存在启动中／运行中／停止中的协调器或 queued／running 同步操作时阻止更新（先停止协调器，再查询／等待 worker 完成）；本地超前、分叉、其他 origin 或普通 wheel 安装需要人工处理。已经最新时 commands 为空。
+- `update_check(force=false, max_age_seconds=86400, timeout=10)`：每个新会话调用一次，向用户报告可用更新。公开 HTTPS API 比较本地提交和官方仓库 main；不访问 SSH。使用 `/git/ref/heads/main` 验证引用／commit SHA，再比较固定 SHA 的 `per_page=1&page=2`，避开第一页的文件差异；不回退请求完整 diff 或执行 fetch。`force` 跳过缓存，缓存最长 604800 秒，0 禁用复用；每次请求超时 1..60 秒，最多两个请求，每个响应最多读取 1 MiB＋1 字节用于判断超限。
+- 查询失败返回 `ok=false`、`update_available=null`，即使已取得目标 SHA 也不据此宣称可安全更新。`error_code` 区分 `upstream_timeout`、`upstream_network_error`、`upstream_rate_limited`、`upstream_http_error`、`upstream_response_too_large`、`upstream_invalid_response`；`error`／`message` 为安全说明，另有 `retryable` 和 `suggested_action`。HTTP 错误附 `http_status`，限流元数据有效时附 `retry_after_seconds`；不回显响应体、URL 或原始异常。响应过大和无效响应不建议盲目重试。
+- 失败不覆盖成功缓存；若有旧结果，`last_successful_check` 包含原查询时间、提交和关系摘要、`stale=true`，以及是否仍对应当前提交／版本的 `same_installation`。旧结果只是历史证据，不用于生成本次更新命令。查询和计划可以写成功查询缓存，不修改 checkout、配置、任务或运行状态。
+- `update_plan` 接受同样参数，重新读取本地 Git 状态后返回 `check`、文字 `blockers`、结构化 `blocker_details`（error_code／message／retryable）、`commands`、`restart_required`。本地超前为 `local_history_ahead`，历史分歧为 `history_diverged`，与上游网络失败分别报告。每条命令包含 `argv`（优先使用）、`cwd` 和供人阅读的 `display`。只为干净的官方 main editable/source 安装生成固定提交的快进方案，存在启动中／运行中／停止中的协调器或 queued／running 同步操作时阻止更新（先停止协调器，再查询／等待 worker 完成）；本地超前、分叉、其他 origin 或普通 wheel 安装需要人工处理。已经最新时 commands 为空。
 - 工具不执行更新。停止 MCP 连接后再次核对 Git 工作区，备份配置和完整状态目录，依次执行命令，失败即停。重启使用相同绝对配置、状态路径，然后验证工具发现和历史读取。远程作业继续由调度器运行，无需重新提交。
 - `settings_get.updates` 暴露默认检查参数及 `cached_check`。缓存是历史结果，可能过期；需要及时判断时调用 `update_check`。状态目录只多出一个小型 JSON 缓存，不修改任务数据。不自动配置定时任务或客户端文件，也不自动安装更新。
 
