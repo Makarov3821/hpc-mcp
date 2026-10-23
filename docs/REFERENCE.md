@@ -321,6 +321,7 @@ CLI：monitor-watch RUN_ID... [--no-auto-sync] [--sync-options JSON] [--cleanup-
 - 工具不执行更新。停止 MCP 连接后再次核对 Git 工作区，备份配置和完整状态目录，依次执行命令，失败即停。重启使用相同绝对配置、状态路径，然后验证工具发现和历史读取。远程作业继续由调度器运行，无需重新提交。
 - `settings_get.updates` 暴露默认检查参数及 `cached_check`。缓存是历史结果，可能过期；需要及时判断时调用 `update_check`。状态目录只多出一个小型 JSON 缓存，不修改任务数据。不自动配置定时任务或客户端文件，也不自动安装更新。
 - `server_version`／`settings_get.version` 本地只读报告启动身份与磁盘身份，`reload_required` 可为 true／false／null。MCP 握手版本也包含启动提交短 SHA 和 dirty 标记；非 Git 安装缺失字段保持未知。`settings_get.tool_catalog` 增加 configured_profile／profile_source。CLI 提供 `--version` 和 `version --json`，无需集群配置或创建状态目录；update_check 和 update_plan 的版本诊断不写入查询缓存。
+- `installation_status` 无参数，默认模式与 advanced 均可发现；返回安装／环境／已知配置状态范围、用户身份、旧／未知进程、门禁阶段、blockers 和 ready_for_exclusive，不显示 token、不停止进程。受保护入口会维护私有 IPC 登记，`settings_get.installation_maintenance` 暴露协议、控制目录环境变量和边界。`update_plan.coordination` 给出必须保持的外部门禁参数，Git／pip 命令本身不构成已持有独占锁。后台协调器收到门禁后停止推进，已预约／已运行同步可以结束；不取消远程作业。独立标准库入口为 `python -m hpc_mcp.installation_guard`，完整用法、内核锁和手动恢复限制见 [安装协调](INSTALLATION_CONTROL.md)。
 
 ## Gaussian 分析与插件调用
 

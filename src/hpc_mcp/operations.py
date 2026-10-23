@@ -40,6 +40,12 @@ def operation_update(history, operation_id, **changes):
 
 
 def start(jobs, run_id, options=None):
+    from .installation_guard import child_lease
+    with child_lease('worker', jobs.history.root, jobs.config_path) as lease:
+        return _start(jobs, run_id, options, lease)
+
+
+def _start(jobs, run_id, options, lease):
     if options is not None and not isinstance(options, dict):
         raise ValueError("options must be a job_sync argument object")
     options = options or {}
@@ -69,7 +75,11 @@ def start(jobs, run_id, options=None):
         try:
             process = subprocess.Popen([sys.executable, "-m", "hpc_mcp.worker", str(jobs.history.root), operation_id],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True, cwd=str(jobs.history.root), env=dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1])))
+                start_new_session=True, cwd=str(jobs.history.root),
+                env=lease.handoff_environment(dict(os.environ,
+                    PYTHONPATH=str(Path(__file__).resolve().parents[1]))),
+                pass_fds=tuple(lease.descriptors))
+            lease.transfer(process.pid)
             operation_update(jobs.history, operation_id, pid=process.pid)
             threading.Thread(target=process.wait, daemon=True).start()
         except OSError as error:

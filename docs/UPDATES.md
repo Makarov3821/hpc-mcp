@@ -1,6 +1,6 @@
 # 升级兼容性与版本诊断
 
-MCP 查询上游、解释迁移差异并生成固定提交的 Git／pip 计划。当前仍由 agent 在停止相关服务和后台操作后执行计划；安装级门禁、独立升级执行器及 quick／full 验收尚未实现，见 plan-new.md Phase 16C–16E。
+MCP 查询上游、解释迁移差异并生成固定提交的 Git／pip 计划。安装级登记与门禁已实现，执行前需要先协调停机并持有独占窗口；固定计划的独立执行器及 quick／full 验收仍待 16D／16E。门禁操作和首次旧版迁移边界见 [安装协调](INSTALLATION_CONTROL.md)。
 
 ## 确认进程实际记录的版本
 
@@ -19,11 +19,11 @@ hpc-mcp version --json
 | process.tool_profile | configured、effective、source；来源可为 default、argument、api，非服务 CLI 为 not_applicable |
 | disk | 本次查询读取的磁盘身份；不会覆盖 process 中的原记录 |
 | reload_required／reload_reasons | 提交、版本、安装位置或已知工作区状态变化时为 true；同提交的干净源码为 false；脏工作区或身份不足时可为 null |
-| installation_lock_enforced | 当前为 false；版本观察尚未提供安装级互斥保护 |
+| installation_lock_enforced／installation_control | 受保护的 CLI／MCP 入口为 true，附控制目录、协议和 draining 状态；绕过入口的嵌入调用为 false |
 
-版本查询不联网、不加载集群配置、不创建状态目录。Git 不可用时保留已知包版本和安装类型；官方 VCS 安装可使用发行元数据中的提交，没有提交时保持未知。不从目录名推测版本，不回显非官方 origin 中可能存在的凭据。
+版本查询不联网、不加载集群配置、不创建状态目录，但保护入口会维护私有 IPC 使用登记。draining 阶段允许诊断；独占或恢复阶段会在导入业务模块前拒绝启动，此时用独立 installation_guard status 查询。Git 不可用时保留已知包版本和安装类型；官方 VCS 安装可使用发行元数据中的提交，没有提交时保持未知。不从目录名推测版本，不回显非官方 origin 中可能存在的凭据。
 
-MCP 握手版本包含启动短 SHA，适用时含 `.dirty`。磁盘 HEAD 前进后，存活进程仍报告原启动提交；重连再查询才能确认新进程的启动身份。源码运行中发生编辑可能产生混合加载，因此 `identity_scope` 明确只保证启动观察，不宣称所有已加载模块与提交逐字一致。
+MCP 握手版本包含启动短 SHA，适用时含 `.dirty`。磁盘 HEAD 前进后，存活进程仍报告原启动提交；重连再查询才能确认新进程的启动身份。使用登记协调的是遵守协议的更新；直接手工修改运行中的源码仍可能产生混合加载，因此 `identity_scope` 明确只保证启动观察，不宣称所有已加载模块与提交逐字一致。
 
 ## 预览工具模式迁移
 

@@ -356,6 +356,8 @@ MCP 提供 `update_check(force=false, max_age_seconds=86400, timeout=10)` 和 `u
 
 用 `hpc-mcp --version` 查看简要版本，用 `hpc-mcp version --json`、MCP `server_version` 或 `settings_get.version` 查看启动时记录的提交、当前磁盘提交和工具模式来源。提交或版本变化会标记 `reload_required=true`；工作区有改动或缺少提交信息时可能返回 `null`，不保证旧进程已加载新版。重连后重新查询，而不是只看磁盘 HEAD。完整字段及元数据边界见 [升级与版本诊断](docs/UPDATES.md)。
 
+`installation_status` 查询同主机使用登记与维护阻止原因；`update_plan.coordination` 给出独立门禁入口及控制目录。先创建维护门禁，再等待同步完成和协调器 stopped、关闭相关连接，并在独占窗口内执行已审阅的升级计划；新工作会被拒绝，已有同步可结束，远程作业不取消。门禁及失败恢复不会按超时自动解锁。自动执行器尚未提供，具体协调步骤和首次旧版本迁移限制见 [安装协调](docs/INSTALLATION_CONTROL.md)。
+
 agent 应检查 `ok`、`blockers`、`commands`；存在启动中／运行中／停止中的协调器或 queued／running 同步 worker 时更新计划会阻止安装，先停止协调器或托管服务并确认 stopped，再通过 `job_get` 中的 `last_sync_operation` 查询并等待结束或核查中断。执行前停止 MCP 连接、再次核对工作区，并按 `cwd` 依次运行 `argv`，任何一步失败立即停止。计划固定检查到的提交，使用 `git fetch`、`git merge --ff-only` 与现有虚拟环境中的 pip，依赖仍遵循仓库锁定文件。有未保存改动、非 `main` 分支、非官方 origin 或分叉时不生成自动更新命令；普通非 editable 安装需按第 2 节重新安装。失败后修复问题再重启服务，不把安装失败当作更新成功。
 
 旧版没有这些工具、更新检查仍因完整响应超限而失败，或不识别新的兼容性参数时，需要先按以下命令手动更新一次。执行前人工核对目标工具目录及 batch／advanced 选择；备份数据后更新，重启仍使用原来的配置、状态路径，并确认 `server_version`／`update_check`／`update_plan` 可用。
@@ -386,6 +388,8 @@ Codex 的旧条目可用 `codex mcp remove xn02-clusters` 移除，再按第 4 �
 清空本地状态前，先通过 retention_status 检查本安装的远程保留声明，并按用户意图释放或保留；持有者身份也在状态库中，丢失后其他安装不会自动接管。共享 work_root/.hpc-mcp-registry 不能作为本机缓存随卸载删除，详见 [保留登记](docs/RETENTION.md)。
 
 先调用 monitor_stop 并确认 stopped；若使用 systemd 托管，先按第 6 节的服务托管步骤禁用并移除用户单元。通过 job_sync_operation 确认已开始的 worker 完成或中断，再停止客户端中的本服务、解除注册并卸载 Python 包：
+
+共享安装还应通过 installation_status 核对其他连接与后台使用者；维护门禁未解决时按 [安装协调](docs/INSTALLATION_CONTROL.md) 收尾。用户级控制目录可能服务多个安装，不随单个安装的卸载整目录删除，也不把锁文件当作可随时清理的缓存。
 
 ```bash
 codex mcp remove hpc-mcp

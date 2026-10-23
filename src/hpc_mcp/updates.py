@@ -386,14 +386,27 @@ class UpdateService:
                          or (version is not None and version["reload_required"] is True))
         migration["client_reload_required"] = (True if reload_needed else None
             if version is not None and version["reload_required"] is None else False)
+        guard = version.get('installation_control', {}) if version else {}
+        admin = [local['python'], '-m', 'hpc_mcp.installation_guard']
+        if guard.get('control_dir'):
+            admin += ['--control-dir', guard['control_dir']]
+        admin += ['--state-dir', str(self.root)]
         return {"ok": not blockers, "check": check, "blockers": blockers,
                 "blocker_details": blocker_details,
                 "version": version, "compatibility": migration,
+                "coordination": {"protocol": 1, "guard_enforced_for_this_process": guard.get('enforced', False),
+                    "status_tool": "installation_status", "admin_argv_prefix": admin,
+                    "gate_required_before_execution": True, "exclusive_window_required": True,
+                    "automatic_process_termination": False, "executor_implemented": False,
+                    "legacy_processes_require_inspection": True},
                 "commands": commands, "execute_in_order": True,
                 "stop_on_error": True, "restart_required": bool(commands),
                 "notes": ["Stop the MCP client connection before running these commands; recheck local changes first.",
                           "Keep the same absolute config/state paths when restarting; history and snapshots are retained.",
                           "Commands are a plan only. This tool never fetches, installs or restarts the server."]
+                         + ["Enter an installation maintenance gate, drain every related client and "
+                            "background operation, and hold the exclusive window before executing "
+                            "Git/pip. Use the standalone guard for inspection; no automatic executor exists yet."]
                          + (["Target requires full verification after installation; "
                              "do not report the upgrade complete before it passes."]
                             if migration.get("full_verification_required") else [])}

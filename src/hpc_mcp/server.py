@@ -15,6 +15,14 @@ from .workflow import WorkflowService, WorkflowLimits
 from .accounting import AccountingService
 from .tool_catalog import ADVANCED_TOOLS, DEFAULT_TOOL_PROFILE, validate_profile
 from .upgrade_metadata import MAX_METADATA_BYTES, MAX_METADATA_RESPONSE_BYTES, METADATA_PATH
+from functools import wraps
+
+DRAIN_READ_TOOLS = frozenset({
+    'server_version', 'installation_status', 'settings_get', 'cluster_list', 'cluster_info',
+    'cluster_check', 'job_get', 'job_list', 'job_logs', 'job_sync_operation', 'batch_status',
+    'monitor_status', 'monitor_notifications', 'monitor_stop', 'application_get',
+    'application_list', 'update_check', 'update_plan',
+})
 
 
 def create_server(service: ClusterService, jobs: JobService, config: ConfigManager | None = None,
@@ -47,6 +55,9 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         "An unavailable check means unknown, not up to date. Use update_plan for upgrade commands; "
         "Read its compatibility summary before upgrading; never silently select advanced or rewrite "
         "client configuration. server_version distinguishes startup identity from disk state. "
+        "installation_status reports cooperating local users and maintenance blockers. "
+        "Pending maintenance rejects new work; close related client connections after draining "
+        "background operations. Maintenance never cancels remote scheduler jobs. "
         "stop the coordinator, inspect active sync operations and stop this MCP connection before executing them externally, then restart with the same "
         "absolute config and state paths. Never reset local changes or resubmit jobs for an update. "
         "Monitoring is explicit opt-in: never start it or enable cleanup without an intended policy. "
@@ -92,6 +103,30 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         "do not create a separate batch per input. Do not re-prepare existing run_ids to switch routes. "
         "Unknown applications still need a user template. "
         "Preview application_remove before deleting; preserve user computation data and history."))
+
+    def protect(function, read_only=False):
+        @wraps(function)
+        def guarded(*args, **kwargs):
+            from .installation_guard import GuardError, draining
+            try:
+                pending = draining()
+            except GuardError as error:
+                from mcp.server.mcpserver.exceptions import ToolError
+                raise ToolError(f'{error.code}: {error}') from None
+            if pending and not read_only and function.__name__ not in DRAIN_READ_TOOLS:
+                from mcp.server.mcpserver.exceptions import ToolError
+                raise ToolError('upgrade_pending: Installation maintenance blocks new work; '
+                                'finish inspection and close this client connection.')
+            return function(*args, **kwargs)
+        return guarded
+
+    def tool(**metadata):
+        annotation = metadata.get('annotations')
+        read_only = getattr(annotation, 'read_only_hint',
+                            getattr(annotation, 'readOnlyHint', False)) is True
+        def register(function):
+            return server.tool(**metadata)(protect(function, read_only))
+        return register
     templates = TemplateService(jobs)
     updates = UpdateService(jobs.history.root, runtime=runtime)
     gaussian = GaussianService(jobs)
@@ -111,7 +146,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
     from .retention import RetentionService
     retention = RetentionService(jobs)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+    @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
                                              idempotentHint=True, openWorldHint=True))
     def retention_finalize(run_ids: list[str]) -> dict[str, Any]:
         """Re-evaluate approved normal-completion rules for explicit known tasks; never delete.
@@ -128,7 +163,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         except (ValueError, OSError) as error:
             return {'ok': False, 'error': 'finalization_invalid_request', 'message': str(error)}
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+    @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                              idempotentHint=True, openWorldHint=True))
     def cluster_registry_probe(cluster: str, initialize: bool = True) -> dict[str, Any]:
         """Initialize/check shared retention registry and actual login-host conflicts.
@@ -141,7 +176,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return maintenance_call(retention.probe, cluster, initialize)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                              idempotentHint=True, openWorldHint=True))
     def retention_status(cluster: str, run_ids: list[str]) -> dict[str, Any]:
         """Inspect shared task holders, release flags, workspace identity and cleanup eligibility.
@@ -152,7 +187,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return maintenance_call(retention.status, cluster, run_ids)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+    @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                              idempotentHint=True, openWorldHint=True))
     def retention_hold(cluster: str, run_ids: list[str], holder: str,
                        reason: str) -> dict[str, Any]:
@@ -165,7 +200,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return maintenance_call(retention.hold, cluster, run_ids, holder, reason)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+    @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
                                              idempotentHint=True, openWorldHint=True))
     def retention_release(cluster: str | None = None, run_ids: list[str] | None = None,
             holder: str = 'submission', reason: str | None = None, dry_run: bool = True,
@@ -180,7 +215,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         return maintenance_call(retention.release, cluster, run_ids, holder, reason,
                                 dry_run, review_token, confirmation_note)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+    @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
                                              idempotentHint=False, openWorldHint=True))
     def cluster_registry_reconcile(cluster: str | None = None, dry_run: bool = True,
             review_token: str | None = None, confirmation_note: str | None = None) -> dict[str, Any]:
@@ -201,7 +236,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         except (ValueError, OSError) as error:
             return {'ok': False, 'error': 'cleanup_invalid_request', 'message': str(error)}
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+    @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
                                              idempotentHint=True, openWorldHint=False))
     def local_cache_cleanup(cluster: str | None = None, project_root: str | None = None,
             run_ids: list[str] | None = None, older_than_seconds: int = 604800,
@@ -222,7 +257,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
             older_than_seconds, categories, max_input_cache_bytes, include_failed, limit, offset,
             dry_run, review_token, confirmation_note)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+    @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
                                              idempotentHint=True, openWorldHint=True))
     def cluster_work_cleanup(cluster: str | None = None, project_root: str | None = None,
             run_ids: list[str] | None = None, older_than_seconds: int = 604800,
@@ -245,13 +280,13 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         return {'ok': False, 'error': error.code, 'message': str(error),
                 'approval_request': error.request}
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                              idempotentHint=True, openWorldHint=False))
     def approval_status() -> dict[str, Any]:
         """Read approval mode and public-key roles; no private keys are stored by this service."""
         return {'ok': True, 'approval': jobs.history.approvals.describe()}
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                              idempotentHint=False, openWorldHint=False))
     def approval_request(action: str, subject: str, token: str) -> dict[str, Any]:
         """Create claims for a separately controlled signer to endorse after reviewing exact material.
@@ -260,7 +295,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return {'ok': True, 'claims': jobs.history.approvals.request(action, subject, token)}
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+    @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                              idempotentHint=True, openWorldHint=False))
     def approval_import(envelope: dict[str, Any]) -> dict[str, Any]:
         """Verify and retain an external signature. Does not execute the endorsed action.
@@ -284,7 +319,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         except (ValueError, OSError) as error:
             return {'ok': False, 'error': 'batch_invalid_request', 'message': str(error)}
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+    @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                              idempotentHint=True, openWorldHint=False))
     def batch_plan(request_key: str, name: str, cluster: str, project_root: str,
                    tasks: list[dict[str, Any]], automation: dict | None = None,
@@ -302,7 +337,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         return batch_call(batches.plan, request_key, name, cluster, project_root, tasks,
             automation, limits, start_monitor, monitor_settings, compact)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+    @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
                                              idempotentHint=True, openWorldHint=True))
     def batch_start(batch_id: str, review_token: str, confirmation_note: str) -> dict[str, Any]:
         """Confirm the exact complete batch once, enroll lifecycles and enable its workflow/coordinator.
@@ -313,7 +348,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return batch_call(batches.start, batch_id, review_token, confirmation_note)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                              idempotentHint=True, openWorldHint=False))
     def batch_status(batch_id: str, limit: int = 50, offset: int = 0,
                      include_completed: bool = False) -> dict[str, Any]:
@@ -325,13 +360,13 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return batch_call(batches.status, batch_id, limit, offset, include_completed)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+    @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                              idempotentHint=True, openWorldHint=False))
     def batch_pause(batch_id: str) -> dict[str, Any]:
         """Pause future batch releases and its monitors; already running jobs/workers continue."""
         return batch_call(batches.pause, batch_id)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+    @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
                                              idempotentHint=False, openWorldHint=True))
     def batch_resume(batch_id: str, task_ids: list[str] | None = None) -> dict[str, Any]:
         """After inspection retry explicitly selected failed steps under existing exact approval.
@@ -341,7 +376,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return batch_call(batches.resume, batch_id, task_ids)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+    @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                              idempotentHint=False, openWorldHint=False))
     def batch_review(batch_id: str, compact: bool = True) -> dict[str, Any]:
         """Pause and refreeze existing snapshots after configuration change; grant no approval.
@@ -351,7 +386,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return batch_call(batches.review, batch_id, compact)
 
-    @server.tool()
+    @tool()
     def job_lifecycle_start(run_id: str) -> dict[str, Any]:
         """Explicitly enable durable submit/track/check/return/cleanup for an approved run.
 
@@ -360,24 +395,24 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return job_call(lifecycles.start, run_id)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True,
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True,
                                              destructiveHint=False, openWorldHint=False))
     def job_lifecycle_get(run_id: str) -> dict[str, Any]:
         """Read persisted progress, separate scheduler/application/sync results and pending action."""
         return lifecycles.get(run_id)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True,
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True,
                                              destructiveHint=False, openWorldHint=False))
     def job_lifecycle_list(limit: int = 50, offset: int = 0) -> dict[str, Any]:
         """List enrolled task lifecycles without submitting or querying the cluster."""
         return lifecycles.list(limit, offset)
 
-    @server.tool()
+    @tool()
     def job_lifecycle_pause(run_id: str) -> dict[str, Any]:
         """Pause future lifecycle and monitoring actions; running jobs/workers continue."""
         return lifecycles.pause(run_id)
 
-    @server.tool()
+    @tool()
     def job_lifecycle_resume(run_id: str) -> dict[str, Any]:
         """After inspection, resume only unfinished steps under the current exact approval.
 
@@ -386,7 +421,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return job_call(lifecycles.start, run_id, True)
 
-    @server.tool()
+    @tool()
     def job_lifecycle_tick(run_id: str) -> dict[str, Any]:
         """Run one enabled lifecycle step. Monitor/coordinator handles bounded queries and sync."""
         return job_call(lifecycles.tick, run_id)
@@ -426,7 +461,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         except (ValueError, OSError) as exc:
             return {'ok': False, 'error': 'setup_flow_invalid_request' if isinstance(exc, ValueError) else 'setup_flow_io_error', 'message': str(exc)}
 
-    @server.tool()
+    @tool()
     def setup_flow_create(kind: str, request_key: str, label: str = '') -> dict[str, Any]:
         """Create/recover cluster_setup or application_adaptation with an idempotency key.
 
@@ -435,7 +470,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return setup_call(setup_flows.create, kind, request_key, label)
 
-    @server.tool()
+    @tool()
     def setup_flow_step(flow_id: str, expected_revision: int, action: Literal['cluster_inputs', 'cluster_probe', 'application_source', 'application_install',
                           'application_review_request', 'application_review_submit', 'reset_failed_step'],
                         payload: dict) -> dict[str, Any]:
@@ -451,7 +486,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return setup_call(setup_flows.step, flow_id, expected_revision, action, payload)
 
-    @server.tool()
+    @tool()
     def setup_flow_confirm(flow_id: str, expected_revision: int, confirmation_token: str,
                            confirmation_note: str) -> dict[str, Any]:
         """After user confirmation of the exact displayed plan, save cluster or activate application.
@@ -461,27 +496,27 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return setup_call(setup_flows.confirm, flow_id, expected_revision, confirmation_token, confirmation_note)
 
-    @server.tool()
+    @tool()
     def setup_flow_get(flow_id: str) -> dict[str, Any]:
         """Read setup state, revision, artifacts and pending action; check confirmation freshness locally."""
         return setup_call(setup_flows.get, flow_id)
 
-    @server.tool()
+    @tool()
     def setup_flow_list(limit: int = 50, offset: int = 0) -> dict[str, Any]:
         """List setup flows separately from computation workflows and read-only probe reports."""
         return setup_call(setup_flows.list, limit, offset)
 
-    @server.tool()
+    @tool()
     def setup_flow_events(flow_id: str, limit: int = 100, after_id: int = 0) -> dict[str, Any]:
         """Read paginated setup events, including interrupted allocation/cleanup diagnostics."""
         return setup_call(setup_flows.events, flow_id, limit, after_id)
 
-    @server.tool()
+    @tool()
     def setup_flow_resume(flow_id: str) -> dict[str, Any]:
         """Recover recorded business intent and allocating/closing/previously authorized cleaning. No new authorization."""
         return setup_call(setup_flows.resume, flow_id)
 
-    @server.tool()
+    @tool()
     def setup_flow_close(flow_id: str, expected_revision: int, outcome: str,
                          artifacts: list[dict] | None = None) -> dict[str, Any]:
         """Close as completed with persisted report/application references, or explicitly abandoned.
@@ -491,7 +526,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return setup_call(setup_flows.close, flow_id, expected_revision, outcome, artifacts)
 
-    @server.tool()
+    @tool()
     def setup_flow_cleanup(flow_id: str, expected_revision: int, dry_run: bool = True) -> dict[str, Any]:
         """Preview/apply deletion of exactly a closed flow's owned workspace. Keep audit and artifacts.
 
@@ -499,17 +534,17 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return setup_call(setup_flows.cleanup, flow_id, expected_revision, dry_run)
 
-    @server.tool()
+    @tool()
     def application_list() -> dict[str, Any]:
         """List application registrations. Empty on first install; unknown apps need user scripts."""
         return applications.list()
 
-    @server.tool()
+    @tool()
     def application_get(application: str, version: int | None = None) -> dict[str, Any]:
         """Get immutable handler files/schema, review token and confirmation and real validation scope."""
         return application_call(applications.get, application, version)
 
-    @server.tool()
+    @tool()
     def application_install(bundle_dir: str) -> dict[str, Any]:
         """Statically install handler.py, manifest.json, original/. Executes no code.
 
@@ -519,12 +554,12 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return application_call(applications.install, bundle_dir)
 
-    @server.tool()
+    @tool()
     def application_update(bundle_dir: str) -> dict[str, Any]:
         """Install a new immutable version; code review and user activation required; old tasks unchanged."""
         return application_call(applications.install, bundle_dir)
 
-    @server.tool()
+    @tool()
     def application_review_request(application: str, version: int, author_session: str) -> dict[str, Any]:
         """Get frozen materials and checklist. Launch a fresh independent reviewer externally.
 
@@ -532,7 +567,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return application_call(applications.review_request, application, version, author_session)
 
-    @server.tool()
+    @tool()
     def application_review_submit(application: str, version: int, review_token: str, report: dict) -> dict[str, Any]:
         """Record the independent reviewer's report verbatim; never invent a passing report.
 
@@ -541,7 +576,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return application_call(applications.review_submit, application, version, review_token, report)
 
-    @server.tool()
+    @tool()
     def application_activate(application: str, version: int, review_token: str,
                              confirmation_note: str) -> dict[str, Any]:
         """Activate independently reviewed exact version after user confirmation. Restart for tool/schema changes.
@@ -551,13 +586,13 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return application_call(applications.activate, application, version, review_token, confirmation_note)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                              idempotentHint=True, openWorldHint=False))
     def application_activation_plan(application: str, version: int) -> dict[str, Any]:
         """Read exact activation material and its token for optional external approver endorsement."""
         return application_call(applications.activation_plan, application, version)
 
-    @server.tool()
+    @tool()
     def application_prepare(application: str, cluster: str, input_path: str, project_root: str,
                             parameters: dict | None = None, version: int | None = None,
                             compact: bool = True) -> dict[str, Any]:
@@ -570,7 +605,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         result = application_call(applications.prepare, application, cluster, input_path, project_root, parameters, version)
         return preparation_receipt(result, compact) if result.get('ok') else result
 
-    @server.tool()
+    @tool()
     def application_validate(run_id: str) -> dict[str, Any]:
         """Assess an authorized real task using registered termination markers and stable hashed log.
 
@@ -578,7 +613,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return application_call(applications.validate, run_id)
 
-    @server.tool()
+    @tool()
     def application_remove(application: str, dry_run: bool = True) -> dict[str, Any]:
         """Preview/apply standard complete uninstall. Prepared/active references block deletion.
 
@@ -587,12 +622,12 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return application_call(applications.remove, application, dry_run)
 
-    @server.tool()
+    @tool()
     def application_cleanup(older_than_seconds: int = 86400, dry_run: bool = True) -> dict[str, Any]:
         """Preview/remove aged inactive unreferenced versions and abandoned managed staging only."""
         return application_call(applications.cleanup, older_than_seconds, dry_run)
 
-    @server.tool()
+    @tool()
     def workflow_plan(name: str, run_ids: list[str], dependencies: list[dict] | None = None,
                       limits: dict | None = None, automation: dict | None = None) -> dict[str, Any]:
         """Claim 1..500 prepared independent runs into a disabled, reviewable submission workflow.
@@ -605,7 +640,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return workflows.plan(name, run_ids, dependencies, limits, automation)
 
-    @server.tool()
+    @tool()
     def workflow_review(workflow_id: str) -> dict[str, Any]:
         """Pause and freeze current concrete execution tasks into a new reviewable workflow plan.
 
@@ -615,7 +650,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return workflows.review(workflow_id)
 
-    @server.tool()
+    @tool()
     def workflow_start(workflow_id: str, review_token: str, confirmation_note: str) -> dict[str, Any]:
         """After user review authorize automatic submissions for this exact workflow plan.
 
@@ -625,7 +660,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return workflows.start(workflow_id, review_token, confirmation_note)
 
-    @server.tool()
+    @tool()
     def workflow_pause(workflow_id: str) -> dict[str, Any]:
         """Stop future workflow releases; an already reserved upload/submission may finish.
 
@@ -633,7 +668,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return workflows.pause(workflow_id)
 
-    @server.tool()
+    @tool()
     def workflow_retry(workflow_id: str, task_ids: list[str]) -> dict[str, Any]:
         """Explicitly reset unsubmitted attention tasks and failed dependency transfer tracking.
 
@@ -642,7 +677,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return workflows.retry(workflow_id, task_ids)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True,
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True,
                                              destructiveHint=False, openWorldHint=False))
     def workflow_status(workflow_id: str | None = None, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         """Read workflow tasks, initial/effective run IDs, authorization, reservations and errors.
@@ -651,7 +686,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return workflows.get(workflow_id) if workflow_id else workflows.list(limit, offset)
 
-    @server.tool()
+    @tool()
     def workflow_tick(workflow_id: str) -> dict[str, Any]:
         """Advance an explicitly enabled workflow once using persistent rate and status budgets.
 
@@ -662,7 +697,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return workflows.tick(workflow_id)
 
-    @server.tool()
+    @tool()
     def job_usage(run_id: str, refresh: bool = True) -> dict[str, Any]:
         """Query LSF bacct/Slurm sacct for one identified run and persist accounting evidence.
 
@@ -672,7 +707,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return accounting.usage(run_id, refresh)
 
-    @server.tool()
+    @tool()
     def usage_report(cluster: str | None = None, project_root: str | None = None,
                      since: str | None = None, until: str | None = None,
                      limit: int = 500, offset: int = 0) -> dict[str, Any]:
@@ -683,7 +718,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return accounting.report(cluster, project_root, since, until, limit, offset)
 
-    @server.tool()
+    @tool()
     def cluster_probe(ssh_host: str, scheduler: str | None = None, work_root: str | None = None,
                       paths: list[str] | None = None, module_avail: bool = True,
                       max_module_bytes: int = 32768, timeout: int = 30,
@@ -700,12 +735,12 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         return profiles.probes.probe(ssh_host, scheduler, work_root, paths, module_avail,
                                      max_module_bytes, timeout, cluster, queue_details)
 
-    @server.tool()
+    @tool()
     def onboarding_report(report_id: str) -> dict[str, Any]:
         """Read persisted probe, script or validation evidence from agent state; no SSH."""
         return {'ok': True, 'report': profiles.store.get(report_id)}
 
-    @server.tool()
+    @tool()
     def profile_get(profile_id: str) -> dict[str, Any]:
         """Read profile, confirmation and validation separately. No remote discovery.
 
@@ -714,7 +749,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return profiles.get(profile_id)
 
-    @server.tool()
+    @tool()
     def profile_list(cluster: str | None = None, application: str | None = None,
                      limit: int = 50, offset: int = 0, compact: bool = True) -> dict[str, Any]:
         """Read legacy profile summaries for migration; these do not authorize execution.
@@ -723,7 +758,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return profiles.list(cluster, application, limit, offset, compact)
 
-    @server.tool()
+    @tool()
     def monitor_watch(run_ids: list[str], auto_sync: bool = True,
                       sync_options: dict | None = None, cleanup_policy: dict | None = None,
                       reset: bool = False) -> dict[str, Any]:
@@ -737,7 +772,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return job_call(monitor.watch, run_ids, auto_sync, sync_options, cleanup_policy, reset)
 
-    @server.tool()
+    @tool()
     def monitor_unwatch(run_id: str) -> dict[str, Any]:
         """Disable future automatic work for a run. Already reserved sync/cleanup finishes.
 
@@ -745,7 +780,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return monitor.unwatch(run_id)
 
-    @server.tool()
+    @tool()
     def monitor_start(settings: dict | None = None) -> dict[str, Any]:
         """Start one detached local coordinator for this state directory; explicit opt-in only.
 
@@ -757,7 +792,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return monitor.start(settings)
 
-    @server.tool()
+    @tool()
     def monitor_stop() -> dict[str, Any]:
         """Request graceful coordinator stop; status queries/reserved cleanup may finish.
 
@@ -766,7 +801,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return monitor.stop()
 
-    @server.tool()
+    @tool()
     def monitor_status(limit: int = 50, offset: int = 0) -> dict[str, Any]:
         """Read coordinator liveness, heartbeat, persisted task policies/errors and log path.
 
@@ -775,7 +810,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return monitor.status(limit, offset)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True,
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True,
                                              destructiveHint=False, openWorldHint=False))
     def monitor_notifications(after_id: int = 0, limit: int = 50) -> dict[str, Any]:
         """Read local completion/retry/attention events for agents to present; no external messages.
@@ -785,7 +820,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return monitor.notifications(after_id, limit)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                              idempotentHint=True, openWorldHint=False))
     def server_version() -> dict[str, Any]:
         """Read startup identity, disk version and reload diagnostics without network access.
@@ -795,7 +830,19 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return runtime.describe()
 
-    @server.tool()
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+                                     idempotentHint=True, openWorldHint=False))
+    def installation_status() -> dict[str, Any]:
+        """Inspect local installation users, maintenance gate and unresolved operations.
+
+        IPC bookkeeping only; never stops processes, rewrites jobs, cancels remote work or
+        exposes maintenance tokens. Unknown identities block exclusive access. Gate control
+        uses the standalone python -m hpc_mcp.installation_guard entrypoint.
+        """
+        from .installation_guard import InstallationControl
+        return InstallationControl().status()
+
+    @tool()
     def update_check(force: bool = False, max_age_seconds: int = 86400,
                      timeout: int = 10) -> dict[str, Any]:
         """Check official upstream once at session start and tell the user if an update exists.
@@ -808,7 +855,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return updates.check(force, max_age_seconds, timeout)
 
-    @server.tool()
+    @tool()
     def update_plan(force: bool = False, max_age_seconds: int = 86400,
                     timeout: int = 10,
                     selected_tool_profile: Literal['batch', 'advanced'] | None = None) -> dict[str, Any]:
@@ -824,7 +871,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         return updates.plan(force, max_age_seconds, timeout,
                             selected_tool_profile=selected_tool_profile)
 
-    @server.tool()
+    @tool()
     def handler_runner_status(probe: bool = True) -> dict[str, Any]:
         """Read local generator permissions and limits; optionally test Linux isolation availability.
 
@@ -833,7 +880,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return application_call(applications.runner.describe, probe)
 
-    @server.tool()
+    @tool()
     def handler_runner_configure(settings: dict, confirmation_note: str) -> dict[str, Any]:
         """Replace local handler-runner settings after explicit user permission.
 
@@ -844,7 +891,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return application_call(applications.runner.configure, settings, confirmation_note)
 
-    @server.tool()
+    @tool()
     def settings_get(cluster: str | None = None) -> dict[str, Any]:
         """Discover every cluster setting and server startup path.
 
@@ -857,6 +904,14 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         settings.pop("name")
         return {"ok": True, "settings": settings, "state_dir": str(jobs.history.root),
                 "version": runtime.describe(),
+                "installation_maintenance": {
+                    "status_tool": "installation_status",
+                    "admin_module": "hpc_mcp.installation_guard",
+                    "control_dir_environment": "HPC_MCP_CONTROL_DIR",
+                    "protocol": 1, "scope": "same-host cooperative Linux processes",
+                    "new_work_during_drain": False, "existing_sync_workers_finish": True,
+                    "remote_jobs_cancelled": False, "automatic_stale_gate_expiry": False,
+                    "executor_implemented": False},
                 'approval': jobs.history.approvals.describe(),
                 'history': {'telemetry_events_per_run': 1000, 'event_page_default': 100,
                             'archive_max_events': 1000, 'archive_max_bytes': 16 * 1024 ** 2},
@@ -964,7 +1019,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
                             "last_successful_check": "stale evidence only; may describe a different local commit"},
                 "config_path": str(config.path) if config else None}
 
-    @server.tool()
+    @tool()
     def script_inspect(script_path: str, cluster: str | None = None,
                        max_bytes: int = 262144) -> dict[str, Any]:
         """Persist read-only Bash/sh or Python AST analysis with SHA and line evidence.
@@ -977,7 +1032,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return profiles.inspect(script_path, cluster, max_bytes)
 
-    @server.tool()
+    @tool()
     def gaussian_inspect(input_file: str) -> dict[str, Any]:
         """Read-only .gjf/.com Link0/Link1 analysis with line numbers and unresolved items.
 
@@ -987,7 +1042,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         from .gaussian import gaussian_inspect as inspect_card
         return inspect_card(input_file)
 
-    @server.tool()
+    @tool()
     def gaussian_result(run_id: str, log_path: str | None = None,
                         max_bytes: int = 1048576) -> dict[str, Any]:
         """Assess a completed downloaded Gaussian log separately from scheduler state.
@@ -998,7 +1053,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return gaussian.result(run_id, log_path, max_bytes)
 
-    @server.tool()
+    @tool()
     def job_sync_preview(run_id: str, mode: str | None = None, includes: list[str] | None = None,
                          excludes: list[str] | None = None, max_file_bytes: int | None = None,
                          max_total_bytes: int | None = None, reserve_bytes: int | None = None,
@@ -1011,7 +1066,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         return jobs.job_sync_preview(run_id, mode, includes, excludes, max_file_bytes,
                                      max_total_bytes, reserve_bytes, timeout)
 
-    @server.tool()
+    @tool()
     def job_sync_start(run_id: str, options: dict | None = None) -> dict[str, Any]:
         """Start a persistent local sync worker and return operation_id immediately.
 
@@ -1020,12 +1075,12 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return job_call(jobs.job_sync_start, run_id, options)
 
-    @server.tool()
+    @tool()
     def job_sync_operation(operation_id: str) -> dict[str, Any]:
         """Read durable sync operation state/progress/result; absent worker marks interrupted."""
         return jobs.job_sync_operation(operation_id)
 
-    @server.tool()
+    @tool()
     def job_storage_cleanup(run_id: str, categories: list[str] | None = None,
                             older_than_seconds: int = 86400, dry_run: bool = True) -> dict[str, Any]:
         """Preview/delete terminal fully synced run storage, preserving history and latest results.
@@ -1036,7 +1091,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return job_call(jobs.job_storage_cleanup, run_id, categories, older_than_seconds, dry_run)
 
-    @server.tool()
+    @tool()
     def input_cache_cleanup(older_than_seconds: int = 86400,
                             max_cache_bytes: int = 10737418240, dry_run: bool = True) -> dict[str, Any]:
         """Preview/delete oldest shared input-cache blobs by age or capacity (nonnegative).
@@ -1046,7 +1101,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return jobs.input_cache_cleanup(older_than_seconds, max_cache_bytes, dry_run)
 
-    @server.tool()
+    @tool()
     def job_remote_cleanup(run_id: str, dry_run: bool = True) -> dict[str, Any]:
         """Preview/delete one registered remote run after fresh terminal status and verified sync.
 
@@ -1056,7 +1111,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return job_call(jobs.job_remote_cleanup, run_id, dry_run)
 
-    @server.tool()
+    @tool()
     def script_generate(scheduler: str, spec: dict) -> dict[str, Any]:
         """Preview a structured Bash batch script; no files, execution or submission.
 
@@ -1070,7 +1125,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return generate_script(scheduler, spec)
 
-    @server.tool()
+    @tool()
     def job_prepare_generated(cluster: str, input_dir: str, spec: dict, outputs: list[str],
                               project_root: str | None = None, input_files: list[str] | None = None,
                               script_name: str = "hpc-mcp-job.sh", output_exclude: list[str] | None = None,
@@ -1085,7 +1140,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         return templates.job_prepare_generated(cluster, input_dir, spec, outputs, project_root,
             input_files, script_name, output_exclude, input_exclude, max_input_bytes)
 
-    @server.tool()
+    @tool()
     def template_import(name: str, definition: dict) -> dict[str, Any]:
         """Save a validated structured template as a new immutable version in agent state.
 
@@ -1097,17 +1152,17 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return templates.template_import(name, definition)
 
-    @server.tool()
+    @tool()
     def template_list(limit: int = 50, offset: int = 0) -> dict[str, Any]:
         """List the latest version of saved templates with pagination."""
         return templates.template_list(limit, offset)
 
-    @server.tool()
+    @tool()
     def template_get(name: str, version: int | None = None) -> dict[str, Any]:
         """Read an immutable template version; omitted version selects latest."""
         return templates.template_get(name, version)
 
-    @server.tool()
+    @tool()
     def template_plan(name: str, cluster: str, input_dir: str,
                       parameters: dict | None = None, version: int | None = None,
                       project_root: str | None = None) -> dict[str, Any]:
@@ -1119,7 +1174,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return templates.template_plan(name, cluster, input_dir, parameters, version, project_root)
 
-    @server.tool()
+    @tool()
     def template_run(plan_id: str) -> dict[str, Any]:
         """Upload and submit an existing template plan using its pinned snapshot and version.
 
@@ -1128,7 +1183,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return templates.template_run(plan_id)
 
-    @server.tool()
+    @tool()
     def cluster_configure(cluster: str, settings: dict) -> dict[str, Any]:
         """Create/update a configured cluster using settings_get's settings keys.
 
@@ -1140,12 +1195,12 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
             raise ValueError("configuration persistence is unavailable")
         return {"ok": True, "settings": config.set(cluster, settings)}
 
-    @server.tool()
+    @tool()
     def cluster_list() -> list[dict]:
         """List locally configured cluster names and connection destinations."""
         return service.list_clusters()
 
-    @server.tool()
+    @tool()
     def cluster_check(cluster: str) -> dict[str, Any]:
         """Check SSH, configured environment, scheduler commands and directory access.
 
@@ -1153,12 +1208,12 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return service.cluster_check(cluster)
 
-    @server.tool()
+    @tool()
     def cluster_info(cluster: str) -> dict[str, Any]:
         """Query visible LSF queues or Slurm partitions with structured resource information."""
         return service.cluster_info(cluster)
 
-    @server.tool()
+    @tool()
     def job_prepare(cluster: str, input_dir: str, script: str,
                     outputs: list[str] | None = None, output_mode: str | None = None,
                     output_exclude: list[str] | None = None, input_exclude: list[str] | None = None,
@@ -1175,7 +1230,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         return jobs.job_prepare(cluster, input_dir, script, outputs, output_mode, output_exclude,
                                 input_exclude, max_input_bytes, project_root, input_files)
 
-    @server.tool()
+    @tool()
     def job_submission_plan(run_id: str, automation: dict | None = None) -> dict[str, Any]:
         """Freeze script/input hashes, full cluster settings, paths and output/automation permissions.
 
@@ -1188,7 +1243,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return job_call(jobs.job_submission_plan, run_id, automation)
 
-    @server.tool()
+    @tool()
     def job_authorize(run_id: str, review_token: str, confirmation_note: str) -> dict[str, Any]:
         """Persist explicit user confirmation of this exact current run plan. Never invent approval.
 
@@ -1197,7 +1252,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return job_call(jobs.job_authorize, run_id, review_token, confirmation_note)
 
-    @server.tool()
+    @tool()
     def job_revoke_authorization(run_id: str) -> dict[str, Any]:
         """Revoke future submit/sync/cleanup permission; does not cancel existing cluster jobs.
 
@@ -1206,7 +1261,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return jobs.job_revoke_authorization(run_id)
 
-    @server.tool()
+    @tool()
     def job_submit(run_id: str) -> dict[str, Any]:
         """Upload, verify and submit a prepared run. Repeated calls never blindly resubmit.
 
@@ -1215,25 +1270,25 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return job_call(jobs.job_submit, run_id)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True,
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True,
                                              destructiveHint=False, openWorldHint=False))
     def job_list(cluster: str | None = None, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         """Read persistent local execution history with pagination."""
         return jobs.job_list(cluster, limit, offset)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True,
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True,
                                              destructiveHint=False, openWorldHint=False))
     def job_get(run_id: str, events_after_id: int = 0, event_limit: int = 100) -> dict[str, Any]:
         """Read a saved plan, file manifests and execution events without querying the cluster."""
         return jobs.job_get(run_id, events_after_id, event_limit)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                             idempotentHint=True, openWorldHint=False))
     def history_events(run_id: str, after_id: int = 0, limit: int = 100) -> dict[str, Any]:
         """Read indexed event pages. Polling telemetry retains the latest 1000 entries per run."""
         return jobs.history.event_page(run_id, after_id, limit)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                             idempotentHint=True, openWorldHint=False))
     def history_event_detail(run_id: str, event_id: int, offset: int = 0,
                              limit: int = 16384) -> dict[str, Any]:
@@ -1243,7 +1298,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return jobs.history.event_detail(run_id, event_id, offset, limit)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+    @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
                                             idempotentHint=False, openWorldHint=False))
     def history_archive(older_than_seconds: int = 86400, limit: int = 1000,
                         dry_run: bool = True) -> dict[str, Any]:
@@ -1254,28 +1309,28 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return jobs.history.archive_events(older_than_seconds, limit, dry_run)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                             idempotentHint=True, openWorldHint=False))
     def history_archives(limit: int = 50, offset: int = 0) -> dict[str, Any]:
         """List archived event paths, row ranges and SHA-256 checksums."""
         return jobs.history.archives(limit, offset)
 
-    @server.tool()
+    @tool()
     def job_status(run_id: str) -> dict[str, Any]:
         """Query the scheduler; unavailable records retain the last known state."""
         return jobs.job_status(run_id)
 
-    @server.tool()
+    @tool()
     def job_recover(run_id: str) -> dict[str, Any]:
         """Recover an ambiguous submission using its remote receipt without submitting again."""
         return jobs.job_recover(run_id)
 
-    @server.tool()
+    @tool()
     def job_logs(run_id: str, stream: str = "stdout", lines: int = 100) -> dict[str, Any]:
         """Read the last 1..1000 lines of the run's stdout or stderr log."""
         return jobs.job_logs(run_id, stream, lines)
 
-    @server.tool()
+    @tool()
     def job_cancel(run_id: str) -> dict[str, Any]:
         """Abandon an unsubmitted unclaimed task locally, or request remote cancellation.
 
@@ -1285,7 +1340,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         # Unsubmitted tasks are abandoned locally; remote cancellation remains a request.
         return jobs.job_cancel(run_id)
 
-    @server.tool()
+    @tool()
     def job_cache_cleanup(run_id: str, older_than_seconds: int = 86400,
                           dry_run: bool = True) -> dict[str, Any]:
         """Preview/delete inactive sync attempts for a run, under its operation lock.
@@ -1295,7 +1350,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return job_call(jobs.job_cache_cleanup, run_id, older_than_seconds, dry_run)
 
-    @server.tool()
+    @tool()
     def job_sync(run_id: str, mode: str | None = None, includes: list[str] | None = None,
                  excludes: list[str] | None = None, destination: str | None = None,
                  layout: str | None = None, overwrite: str | None = None,
@@ -1341,7 +1396,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
             values = parameters.model_dump(exclude_none=True, exclude_unset=True) if parameters is not None else None
             return application_prepare(app, cluster, input_path, project_root, values, bound_versions.get(cluster, record["version"]), compact)
         prepare.__annotations__['parameters'] = model | None
-        server.add_tool(prepare, name=app + '_prepare', description=(
+        server.add_tool(protect(prepare), name=app + '_prepare', description=(
             'Low-level prepare-only/manual entrypoint for ' + app + '; daily calculations use '
             'batch_plan with application="' + app + '", even for one input. No submit; '
             'version selected from confirmed registry.'))

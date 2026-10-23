@@ -7,17 +7,23 @@ import signal
 import sys
 import time
 
-from .config import Cluster
-from .history import History, now
-from .jobs import JobService
-from .monitor import MonitorService, settings_from, state_lock
-from .monitor_engine import MonitorEngine
-from .workflow import WorkflowService
-from .lifecycle import LifecycleService
 from dataclasses import replace
 
 
 def main():
+    from .bootstrap import background
+    return background('coordinator', _run)
+
+
+def _run():
+    from .config import Cluster
+    from .history import History, now
+    from .jobs import JobService
+    from .monitor import MonitorService, settings_from, state_lock
+    from .monitor_engine import MonitorEngine
+    from .workflow import WorkflowService
+    from .lifecycle import LifecycleService
+    from .installation_guard import draining
     history = History(sys.argv[1])
     instance_id = sys.argv[2]
     service = MonitorService(JobService({}, history.root))
@@ -41,14 +47,15 @@ def main():
             clusters = {name: Cluster(**values) for name, values in runtime['clusters'].items()}
             service = MonitorService(JobService(clusters, history.root, config_path=runtime.get('config_path')))
             settings = settings_from(runtime['settings'])
-            engine = MonitorEngine(service, settings, stopping=lambda: stopped[0])
-            workflows = WorkflowService(service.jobs, stopping=lambda: stopped[0] or service.runtime().get('stop_requested'))
+            engine = MonitorEngine(service, settings, stopping=lambda: stopped[0] or draining())
+            workflows = WorkflowService(service.jobs, stopping=lambda: stopped[0] or draining()
+                                        or service.runtime().get('stop_requested'))
             lifecycles = LifecycleService(service.jobs, stopping=workflows.stopping)
             next_workflow_cycle = 0
             next_lifecycle_cycle = 0
             service.runtime_update(instance_id, state='running', pid=os.getpid(), heartbeat_at=now())
             logger.info('Coordinator %s started; %d cluster configurations', instance_id, len(clusters))
-            while not stopped[0]:
+            while not stopped[0] and not draining():
                 runtime = service.runtime()
                 if runtime.get('instance_id') != instance_id or runtime.get('stop_requested'):
                     break
@@ -87,7 +94,7 @@ def main():
                     service.runtime_update(instance_id, last_error=str(error)[:4000], heartbeat_at=now())
                     # A failing maintenance action must not create a hot loop.
                     deadline = time.monotonic() + settings.retry_initial_seconds
-                    while time.monotonic() < deadline and not stopped[0] and not service.runtime().get('stop_requested'):
+                    while time.monotonic() < deadline and not stopped[0] and not draining() and not service.runtime().get('stop_requested'):
                         time.sleep(0.5)
                 time.sleep(0.5)
             service.runtime_update(instance_id, state='stopped', stopped_at=now(), heartbeat_at=now())

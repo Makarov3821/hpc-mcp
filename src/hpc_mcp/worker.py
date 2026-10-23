@@ -2,13 +2,18 @@
 
 import sys
 import os
-from .config import Cluster
-from .jobs import JobService
-from .history import History
-from .operations import operation_get, operation_update
 
 
 def main():
+    from .bootstrap import background
+    return background('worker', _run)
+
+
+def _run():
+    from .config import Cluster
+    from .jobs import JobService
+    from .history import History
+    from .operations import operation_get, operation_update
     history = History(sys.argv[1])
     operation_id = sys.argv[2]
     operation = operation_get(history, operation_id)

@@ -156,7 +156,7 @@ class SubmissionTests(unittest.TestCase):
         count=len(self.fixture.transport.commands)
         from hpc_mcp.worker import main
         with patch('sys.argv',['worker',str(self.fixture.state),operation['operation_id']]), \
-                patch('hpc_mcp.worker.JobService',return_value=self.jobs): main()
+                patch('hpc_mcp.jobs.JobService',return_value=self.jobs): main()
         stored=operation_get(self.jobs.history,operation['operation_id'])
         self.assertEqual(stored['state'],'failed');self.assertIn('stale',stored['error'])
         self.assertEqual(len(self.fixture.transport.commands),count)

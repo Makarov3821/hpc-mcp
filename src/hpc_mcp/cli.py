@@ -6,15 +6,22 @@ import os
 import sys
 import sqlite3
 
-from .config import ConfigManager, load_config
 from pathlib import Path
-from .service import ClusterService
 
 
 def main():
+    # Older editable installations may still have this console entrypoint.
+    from .bootstrap import main as protected_main
+    return protected_main()
+
+
+def _main():
+    from .config import ConfigManager, load_config
+    from .service import ClusterService
     from .runtime_info import RuntimeIdentity
     runtime = RuntimeIdentity()
-    parser = argparse.ArgumentParser(description="Inspect LSF/Slurm clusters over SSH")
+    parser = argparse.ArgumentParser(description="Inspect LSF/Slurm clusters over SSH",
+                                     allow_abbrev=False)
     parser.add_argument('--version', action='version', version=runtime.display(runtime.startup))
     parser.add_argument("--config", default=os.environ.get("HPC_MCP_CONFIG", "clusters.toml"))
     parser.add_argument("--state-dir", default=os.environ.get("HPC_MCP_STATE", ".hpc-mcp"))

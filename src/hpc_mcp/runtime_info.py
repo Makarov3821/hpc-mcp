@@ -60,6 +60,8 @@ class RuntimeIdentity:
         return f"hpc-mcp {installation['version']} ({', '.join(details)})"
 
     def describe(self, disk=None):
+        from .installation_guard import current_status
+        guard = current_status()
         if disk is None:
             from .updates import installation
             disk = installation()
@@ -81,4 +83,4 @@ class RuntimeIdentity:
                 "reload_reasons": reasons,
                 "identity_scope": "startup_observation; does not prove all loaded modules match "
                                   "when code is edited during runtime",
-                "installation_lock_enforced": False}
+                "installation_lock_enforced": guard['enforced'], "installation_control": guard}

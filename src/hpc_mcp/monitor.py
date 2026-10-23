@@ -251,6 +251,11 @@ class MonitorService:
         return {'ok': True, 'monitor': value, 'notes': ['Existing sync workers continue; this does not cancel the scheduler job.']}
 
     def start(self, settings=None, foreground=False):
+        from .installation_guard import child_lease
+        with child_lease('coordinator', self.history.root, self.jobs.config_path) as lease:
+            return self._start(settings, foreground, lease)
+
+    def _start(self, settings, foreground, lease):
         requested = settings_from(settings) if settings is not None else None
         with state_lock(self.history, 'monitor-control.lock'):
             current = self.runtime()
@@ -273,13 +278,18 @@ class MonitorService:
                 db.execute('INSERT OR REPLACE INTO monitor_runtime VALUES (1,?)', (json.dumps(value),))
             try:
                 argv = [sys.executable, '-m', 'hpc_mcp.coordinator', str(self.history.root), instance_id]
-                environment = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+                environment = lease.handoff_environment(dict(os.environ,
+                    PYTHONPATH=str(Path(__file__).resolve().parents[1])))
                 if foreground:
                     self.runtime_update(instance_id, pid=os.getpid())
+                    lease.transfer(os.getpid())
+                    for descriptor in lease.descriptors:
+                        os.set_inheritable(descriptor, True)
                     os.execve(sys.executable, argv, environment)
                 process = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-                    cwd=str(self.history.root), env=environment)
+                    cwd=str(self.history.root), env=environment, pass_fds=tuple(lease.descriptors))
+                lease.transfer(process.pid)
                 self.runtime_update(instance_id, pid=process.pid)
                 threading.Thread(target=process.wait, daemon=True).start()
             except OSError as error:
