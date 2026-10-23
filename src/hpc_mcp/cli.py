@@ -12,12 +12,17 @@ from .service import ClusterService
 
 
 def main():
+    from .runtime_info import RuntimeIdentity
+    runtime = RuntimeIdentity()
     parser = argparse.ArgumentParser(description="Inspect LSF/Slurm clusters over SSH")
+    parser.add_argument('--version', action='version', version=runtime.display(runtime.startup))
     parser.add_argument("--config", default=os.environ.get("HPC_MCP_CONFIG", "clusters.toml"))
     parser.add_argument("--state-dir", default=os.environ.get("HPC_MCP_STATE", ".hpc-mcp"))
     parser.add_argument('--approval-policy', default=os.environ.get('HPC_MCP_APPROVAL_POLICY'),
                         help='External Ed25519 public-key policy; requires protected service startup')
     sub = parser.add_subparsers(dest="action", required=True)
+    version = sub.add_parser('version', help='Show process and disk identity without network access')
+    version.add_argument('--json', action='store_true', help='Return structured version diagnostics')
     sub.add_parser("list")
     sub.add_parser('approval-status')
     approval_request = sub.add_parser('approval-request')
@@ -117,13 +122,18 @@ def main():
     for action in ("check", "info"):
         sub.add_parser(action).add_argument("cluster")
     serve = sub.add_parser("serve", help="Run MCP over stdio (requires the mcp extra)")
-    serve.add_argument('--tool-profile', choices=('batch', 'advanced'), default='batch',
+    serve.add_argument('--tool-profile', choices=('batch', 'advanced'), default=None,
         help='Daily unified batch catalog (default), or full low-level compatibility tools')
     for action in ("update-check", "update-plan"):
         update = sub.add_parser(action, help="Check upstream or print safe update commands")
         update.add_argument("--force", action="store_true")
         update.add_argument("--max-age-seconds", type=int, default=86400)
         update.add_argument("--timeout", type=int, default=10)
+        if action == 'update-plan':
+            update.add_argument('--configured-tool-profile', choices=('default', 'batch', 'advanced'),
+                help='Report the existing client startup override; omitted means unknown')
+            update.add_argument('--selected-tool-profile', choices=('batch', 'advanced'),
+                help='Preview an explicitly chosen target profile; does not edit client config')
     inspect = sub.add_parser("script-inspect", help="Read-only Bash inspection and review-only draft")
     inspect.add_argument("script_path")
     inspect.add_argument("--cluster")
@@ -366,6 +376,10 @@ def main():
     if unknown and args.action not in legacy_actions:
         parser.error('unrecognized arguments: ' + ' '.join(unknown))
     try:
+        if args.action == 'version':
+            value = runtime.describe()
+            print(json.dumps(value, ensure_ascii=False, indent=2) if args.json else value['display'])
+            return
         if args.action == 'retention-finalize':
             from .jobs import JobService
             from .finalization import FinalizationService
@@ -549,9 +563,12 @@ def main():
             return
         if args.action in ("update-check", "update-plan"):
             from .updates import UpdateService
-            updates = UpdateService(args.state_dir)
+            updates = UpdateService(args.state_dir, runtime=runtime)
             method = updates.check if args.action == "update-check" else updates.plan
-            data = method(args.force, args.max_age_seconds, args.timeout)
+            options = ({"configured_tool_profile": args.configured_tool_profile,
+                        "selected_tool_profile": args.selected_tool_profile}
+                       if args.action == 'update-plan' else {})
+            data = method(args.force, args.max_age_seconds, args.timeout, **options)
             print(json.dumps(data, ensure_ascii=False, indent=2))
             if not data["ok"]:
                 sys.exit(1)
@@ -619,8 +636,10 @@ def main():
         if args.action == "serve":
             from .jobs import JobService
             from .server import create_server
+            runtime.set_profile(args.tool_profile,
+                                source='argument' if args.tool_profile is not None else 'default')
             create_server(service, JobService(service.clusters, args.state_dir, config_path=args.config),
-                config, tool_profile=args.tool_profile).run(transport="stdio")
+                config, tool_profile=args.tool_profile, runtime_identity=runtime).run(transport="stdio")
             return
         if args.action == "list":
             data = {"ok": True, "clusters": service.list_clusters()}

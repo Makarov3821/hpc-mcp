@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "package_version": "0.1.0",
+  "default_tool_profile": "batch",
+  "supported_tool_profiles": [
+    "batch",
+    "advanced"
+  ],
+  "advanced_only_tools": [
+    "application_prepare",
+    "input_cache_cleanup",
+    "job_authorize",
+    "job_cache_cleanup",
+    "job_lifecycle_get",
+    "job_lifecycle_list",
+    "job_lifecycle_pause",
+    "job_lifecycle_resume",
+    "job_lifecycle_start",
+    "job_lifecycle_tick",
+    "job_prepare",
+    "job_prepare_generated",
+    "job_remote_cleanup",
+    "job_status",
+    "job_storage_cleanup",
+    "job_submission_plan",
+    "job_submit",
+    "job_sync",
+    "job_sync_preview",
+    "job_sync_start",
+    "monitor_unwatch",
+    "monitor_watch",
+    "profile_get",
+    "profile_list",
+    "script_generate",
+    "template_get",
+    "template_import",
+    "template_list",
+    "template_plan",
+    "template_run",
+    "workflow_pause",
+    "workflow_plan",
+    "workflow_retry",
+    "workflow_review",
+    "workflow_start",
+    "workflow_tick"
+  ],
+  "recommended_calculation_tools": [
+    "batch_plan",
+    "batch_start",
+    "batch_status"
+  ],
+  "dynamic_prepare_tools_profile": "advanced",
+  "renamed_tools": [],
+  "minimum_python": [
+    3,
+    11
+  ],
+  "manual_migration_required": false,
+  "full_verification_required": false,
+  "migration_notes": [
+    "Daily calculations use batch_plan, batch_start and batch_status for one or multiple inputs.",
+    "The batch catalog hides manual prepare, submit, sync and advanced workflow entrypoints; use an explicitly selected advanced profile for compatibility.",
+    "Application-specific prepare tools are discovered only in the advanced profile after restarting; registered handlers remain usable through batch_plan.",
+    "Tool-profile changes do not migrate, recreate or resubmit existing tasks."
+  ]
+}

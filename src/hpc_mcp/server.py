@@ -13,12 +13,21 @@ from .monitor import MonitorService, MonitorSettings, cleanup_from
 from .profiles import ProfileService
 from .workflow import WorkflowService, WorkflowLimits
 from .accounting import AccountingService
-from .tool_catalog import ADVANCED_TOOLS, validate_profile
+from .tool_catalog import ADVANCED_TOOLS, DEFAULT_TOOL_PROFILE, validate_profile
+from .upgrade_metadata import MAX_METADATA_BYTES, MAX_METADATA_RESPONSE_BYTES, METADATA_PATH
 
 
 def create_server(service: ClusterService, jobs: JobService, config: ConfigManager | None = None,
-                  tool_profile: str = 'batch'):
+                  tool_profile: str | None = None, runtime_identity=None):
+    configured_profile = tool_profile
+    tool_profile = DEFAULT_TOOL_PROFILE if tool_profile is None else tool_profile
     validate_profile(tool_profile)
+    from .runtime_info import RuntimeIdentity
+    runtime = runtime_identity or RuntimeIdentity()
+    if runtime_identity is None:
+        runtime.set_profile(configured_profile, source='api' if configured_profile else 'default')
+    if runtime.profile['effective'] != tool_profile:
+        raise ValueError('runtime identity does not match the server tool profile')
     from mcp.server import MCPServer
     from mcp.types import ToolAnnotations
     hidden_tools = set(ADVANCED_TOOLS) if tool_profile == 'batch' else set()
@@ -26,7 +35,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
     if config is not None:
         jobs.config_path = config.path
 
-    server = MCPServer("hpc-mcp", instructions=(
+    server = MCPServer("hpc-mcp", version=runtime.protocol_version(), instructions=(
         ('Tool catalog: batch (default). Single and multiple inputs use the same batch tools. '
          'Manual preparation/submission/sync and advanced workflow tools are unavailable here. '
          'Use CLI or explicitly restart serve --tool-profile advanced for those cases; '
@@ -36,6 +45,8 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
          'still default to the batch route. ') +
         "At session start, call update_check once and tell the user if an update is available. "
         "An unavailable check means unknown, not up to date. Use update_plan for upgrade commands; "
+        "Read its compatibility summary before upgrading; never silently select advanced or rewrite "
+        "client configuration. server_version distinguishes startup identity from disk state. "
         "stop the coordinator, inspect active sync operations and stop this MCP connection before executing them externally, then restart with the same "
         "absolute config and state paths. Never reset local changes or resubmit jobs for an update. "
         "Monitoring is explicit opt-in: never start it or enable cleanup without an intended policy. "
@@ -82,7 +93,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         "Unknown applications still need a user template. "
         "Preview application_remove before deleting; preserve user computation data and history."))
     templates = TemplateService(jobs)
-    updates = UpdateService(jobs.history.root)
+    updates = UpdateService(jobs.history.root, runtime=runtime)
     gaussian = GaussianService(jobs)
     monitor = MonitorService(jobs)
     profiles = ProfileService(service, jobs)
@@ -774,6 +785,16 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """
         return monitor.notifications(after_id, limit)
 
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+                                             idempotentHint=True, openWorldHint=False))
+    def server_version() -> dict[str, Any]:
+        """Read startup identity, disk version and reload diagnostics without network access.
+
+        A startup observation is not proof of loaded-code consistency when files change
+        during runtime. Dirty or unknown identities can return reload_required=null.
+        """
+        return runtime.describe()
+
     @server.tool()
     def update_check(force: bool = False, max_age_seconds: int = 86400,
                      timeout: int = 10) -> dict[str, Any]:
@@ -789,15 +810,19 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
 
     @server.tool()
     def update_plan(force: bool = False, max_age_seconds: int = 86400,
-                    timeout: int = 10) -> dict[str, Any]:
+                    timeout: int = 10,
+                    selected_tool_profile: Literal['batch', 'advanced'] | None = None) -> dict[str, Any]:
         """Return pinned fast-forward Git/pip commands for a clean official main checkout.
 
         Run commands externally in order after stopping the MCP connection; stop on failure.
         Never executes the plan. blocker_details provides structured reasons alongside
         blockers; do not treat all upstream failures as offline. Restart with the same
         config/state paths afterwards.
+        Compatibility is read from the pinned target, not inferred from this server's
+        defaults. selected_tool_profile only previews a choice; client config is unchanged.
         """
-        return updates.plan(force, max_age_seconds, timeout)
+        return updates.plan(force, max_age_seconds, timeout,
+                            selected_tool_profile=selected_tool_profile)
 
     @server.tool()
     def handler_runner_status(probe: bool = True) -> dict[str, Any]:
@@ -831,10 +856,13 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
             Cluster("example", "ssh-alias", "lsf", "/shared/jobs"))
         settings.pop("name")
         return {"ok": True, "settings": settings, "state_dir": str(jobs.history.root),
+                "version": runtime.describe(),
                 'approval': jobs.history.approvals.describe(),
                 'history': {'telemetry_events_per_run': 1000, 'event_page_default': 100,
                             'archive_max_events': 1000, 'archive_max_bytes': 16 * 1024 ** 2},
                 "tool_catalog": {"profile": tool_profile, "default_calculation_route": "batch",
+                    "configured_profile": runtime.profile['configured'],
+                    "profile_source": runtime.profile['source'],
                     "advanced_enabled": tool_profile == 'advanced',
                     "hidden_tools": sorted(hidden_tools),
                     "advanced_startup_option": ["serve", "--tool-profile", "advanced"],
@@ -922,7 +950,16 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
                             "query_strategy": "lightweight_ref_and_nonfirst_page_comparison",
                             "error_fields": ["error_code", "message", "retryable",
                                              "suggested_action", "http_status",
-                                             "retry_after_seconds"],
+                                             "retry_after_seconds", "max_response_bytes"],
+                            "version_tool": "server_version",
+                            "plan_options": {"selected_tool_profile": None,
+                                             "tool_profiles": ['batch', 'advanced'],
+                                             "changes_client_configuration": False},
+                            "target_metadata": {"path": METADATA_PATH,
+                                "schema_version": 1, "max_file_bytes": MAX_METADATA_BYTES,
+                                "max_response_bytes": MAX_METADATA_RESPONSE_BYTES,
+                                "source": "official API at pinned target SHA",
+                                "unknown_blocks_update_commands": True},
                             "failed_check_status": "unknown",
                             "last_successful_check": "stale evidence only; may describe a different local commit"},
                 "config_path": str(config.path) if config else None}

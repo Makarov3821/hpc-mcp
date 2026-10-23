@@ -25,6 +25,9 @@ hpc-mcp = "hpc_mcp.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+hpc_mcp = ["upgrade_metadata.json"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"

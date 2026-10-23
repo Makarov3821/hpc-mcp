@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -17,6 +18,76 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @unittest.skipIf(Client is None, 'install mcp extra for real stdio integration')
 class StdioIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_version_identity_disk_change_and_profile_reconnect_in_both_modes(self):
+        from hpc_mcp.history import History, now
+        for mode in ('auto', 'legacy'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repo = root / 'repo'
+                repo.mkdir()
+                shutil.copytree(ROOT / 'src', repo / 'src',
+                                ignore=shutil.ignore_patterns('__pycache__', '*.egg-info'))
+                shutil.copyfile(ROOT / 'pyproject.toml', repo / 'pyproject.toml')
+                (repo / '.gitignore').write_text('__pycache__/\n*.pyc\n*.egg-info/\n')
+                def git(*args):
+                    return subprocess.run(['git', '-C', str(repo), *args],
+                        capture_output=True, text=True, check=True).stdout.strip()
+                git('init', '--initial-branch=main')
+                git('remote', 'add', 'origin', 'https://github.com/Makarov3821/hpc-mcp.git')
+                git('add', '.')
+                git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                    'commit', '-m', 'Initial temporary test source')
+                before = git('rev-parse', 'HEAD')
+                state = root / 'state'
+                history = History(state)
+                run = {'run_id': 'r_' + 'a' * 32, 'created_at': now(),
+                       'phase': 'prepared', 'state': 'unknown'}
+                history.add(run)
+                args = ['-m', 'hpc_mcp', '--config', str(root / 'missing.toml'),
+                        '--state-dir', str(state), 'serve']
+                def parameters(profile=None):
+                    return StdioServerParameters(command=sys.executable,
+                        args=args + (['--tool-profile', profile] if profile else []),
+                        env=dict(os.environ, PYTHONPATH=str(repo / 'src')), cwd=str(root))
+                async def call(client, name, arguments=None):
+                    result = await client.call_tool(name, arguments or {})
+                    self.assertFalse(result.is_error, result.content)
+                    return result.structured_content
+                async with Client(parameters(), mode=mode) as client:
+                    initial = await call(client, 'server_version')
+                    self.assertEqual(initial['process']['installation']['commit'], before)
+                    self.assertIs(initial['reload_required'], False)
+                    self.assertIn('+g' + before[:7], client.server_info.version)
+                    tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+                    self.assertTrue(tools['server_version'].annotations.read_only_hint)
+                    self.assertFalse(tools['server_version'].annotations.open_world_hint)
+                    settings = await call(client, 'settings_get')
+                    self.assertEqual(settings['tool_catalog']['profile_source'], 'default')
+                    self.assertIsNone(settings['tool_catalog']['configured_profile'])
+                    # Advance only the temporary checkout while this MCP process stays alive.
+                    (repo / 'upgrade-marker.txt').write_text('Synthetic disk revision\n')
+                    git('add', 'upgrade-marker.txt')
+                    git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                        'commit', '-m', 'Advance temporary disk revision')
+                    after = git('rev-parse', 'HEAD')
+                    changed = await call(client, 'server_version')
+                    self.assertTrue(changed['reload_required'])
+                    self.assertEqual(changed['process']['installation']['commit'], before)
+                    self.assertEqual(changed['disk']['commit'], after)
+                    self.assertEqual((await call(client, 'job_get', {'run_id': run['run_id']}))['run'], run)
+                for profile in ('batch', 'advanced'):
+                    async with Client(parameters(profile), mode=mode) as client:
+                        value = await call(client, 'server_version')
+                        self.assertEqual(value['process']['installation']['commit'], after)
+                        self.assertIs(value['reload_required'], False)
+                        settings = await call(client, 'settings_get')
+                        self.assertEqual(settings['tool_catalog']['profile_source'], 'argument')
+                        self.assertEqual(settings['tool_catalog']['configured_profile'], profile)
+                        tools = {tool.name for tool in (await client.list_tools()).tools}
+                        self.assertEqual('job_prepare' in tools, profile == 'advanced')
+                        self.assertIn('batch_plan', tools)
+                        self.assertEqual((await call(client, 'job_get', {'run_id': run['run_id']}))['run'], run)
+
     async def test_batch_tools_annotations_and_durable_start_in_both_modes(self):
         for mode in ('auto', 'legacy'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:

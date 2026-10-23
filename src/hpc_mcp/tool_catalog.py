@@ -1,6 +1,7 @@
 """Daily batch tools and an explicit advanced compatibility catalog."""
 
 TOOL_PROFILES = ('batch', 'advanced')
+DEFAULT_TOOL_PROFILE = 'batch'
 
 # Backend methods and CLI commands remain available in both profiles. These MCP
 # entrypoints expose alternative manual pipelines and are omitted from daily use.

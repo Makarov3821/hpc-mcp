@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from hpc_mcp.updates import REPOSITORY, UpdateService, installation
+from hpc_mcp.upgrade_metadata import local_metadata
 
 
 def reference(commit):
@@ -20,13 +21,20 @@ class UpdateTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
-        self.updates = UpdateService(self.root / "state")
+        from hpc_mcp.runtime_info import RuntimeIdentity
         self.local = {"version": "0.1.0", "python": "/venv/bin/python", "kind": "source",
                       "checkout": str(self.root / "checkout"), "commit": "a" * 40,
                       "branch": "main", "dirty": False, "origin": REPOSITORY + ".git"}
         self.install_patch = patch("hpc_mcp.updates.installation", return_value=self.local)
         self.install_patch.start()
         self.addCleanup(self.install_patch.stop)
+        runtime = RuntimeIdentity()
+        runtime.set_profile()
+        self.updates = UpdateService(self.root / "state", runtime=runtime)
+        metadata = {**local_metadata(), "status": "verified", "target_commit": "b" * 40}
+        target = patch('hpc_mcp.updates.target_metadata', return_value=metadata)
+        target.start()
+        self.addCleanup(target.stop)
 
     def remote(self, status="ahead"):
         return patch("hpc_mcp.updates._request", side_effect=[

@@ -49,6 +49,13 @@ class UpdateHTTPTests(unittest.TestCase):
         install = patch("hpc_mcp.updates.installation", return_value=self.local)
         install.start()
         self.addCleanup(install.stop)
+        # Keep these Phase 16A cases focused on discovery. Full metadata HTTP paths
+        # and profile provenance are exercised in test_upgrade_metadata.
+        from hpc_mcp.upgrade_metadata import local_metadata
+        target = patch('hpc_mcp.updates.target_metadata', return_value={
+            **local_metadata(), 'status': 'verified', 'target_commit': 'b' * 40})
+        target.start()
+        self.addCleanup(target.stop)
 
     def http(self, *values):
         responses = [value if isinstance(value, Exception) else Response(value) for value in values]
@@ -56,7 +63,7 @@ class UpdateHTTPTests(unittest.TestCase):
 
     def test_uses_lightweight_ref_and_pinned_nonfirst_page_with_empty_commits(self):
         with self.http(reference(), comparison()) as network:
-            result = self.service.plan()
+            result = self.service.plan(selected_tool_profile='batch')
         self.assertTrue(result["ok"])
         self.assertTrue(result["check"]["update_available"])
         urls = [call.args[0].full_url for call in network.call_args_list]

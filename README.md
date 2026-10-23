@@ -343,18 +343,22 @@ systemctl --user daemon-reload
 
 ## 7. 更新与旧版本迁移
 
-MCP 提供 `update_check(force=false, max_age_seconds=86400, timeout=10)` 和 `update_plan`（相同参数）。前者通过公开 GitHub HTTPS API 比较本地提交与上游 `main`，后者返回带 `argv`、`cwd` 的有序命令，不直接执行更新。当前版本号可能不变，因此以提交而非版本号判断更新。检查结果保存在指定状态目录的 `update-check.json`，默认一天复用；服务启动不主动联网。MCP 会向客户端提供会话检查指引，实际提示依赖 agent 调用工具，不是桌面推送通知。
+MCP 提供 `update_check(force=false, max_age_seconds=86400, timeout=10)` 和 `update_plan`。前者通过公开 GitHub HTTPS API 比较本地提交与上游 `main`，后者还接受可选的 `selected_tool_profile="batch"|"advanced"`，返回兼容性摘要与带 `argv`、`cwd` 的有序命令，不直接执行更新。当前版本号可能不变，因此以提交而非版本号判断更新。检查结果保存在指定状态目录的 `update-check.json`，默认一天复用；服务启动不主动联网。MCP 会向客户端提供会话检查指引，实际提示依赖 agent 调用工具，不是桌面推送通知。
 
 更新查询使用轻量引用及不附带文件差异的分页比较，每个响应最多读取 1 MiB。失败时 `update_available=null`；按 `error_code`、`retryable` 和 `suggested_action` 处理，限流时遵守 `retry_after_seconds`。响应过大或格式错误不能靠反复重试解决。`last_successful_check` 只是带时间、`stale=true` 和 `same_installation` 标记的旧证据，不代表本次已验证或已是最新；失败不覆盖原成功缓存。计划同时提供文字 `blockers` 和结构化 `blocker_details`。
 
 ```bash
 /ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/clusters.toml --state-dir /ABS/HPC_MCP/state update-check
-/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/clusters.toml --state-dir /ABS/HPC_MCP/state update-plan --force
+/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/clusters.toml --state-dir /ABS/HPC_MCP/state update-plan --force --selected-tool-profile batch
 ```
+
+示例明确选择升级后使用 batch；需要兼容手工入口时显式选择 advanced。执行前检查 `compatibility` 中的目标默认值、生效模式、隐藏／更名工具和推荐入口，不静默修改客户端启动配置。独立 CLI 无法知道客户端原来是否写了 `--tool-profile`；也可用 `--configured-tool-profile default|batch|advanced` 报告已经核实的原配置。目标元数据缺失、无效或需要手动迁移时不生成更新命令，不能把当前版本的默认值套给目标版本。
+
+用 `hpc-mcp --version` 查看简要版本，用 `hpc-mcp version --json`、MCP `server_version` 或 `settings_get.version` 查看启动时记录的提交、当前磁盘提交和工具模式来源。提交或版本变化会标记 `reload_required=true`；工作区有改动或缺少提交信息时可能返回 `null`，不保证旧进程已加载新版。重连后重新查询，而不是只看磁盘 HEAD。完整字段及元数据边界见 [升级与版本诊断](docs/UPDATES.md)。
 
 agent 应检查 `ok`、`blockers`、`commands`；存在启动中／运行中／停止中的协调器或 queued／running 同步 worker 时更新计划会阻止安装，先停止协调器或托管服务并确认 stopped，再通过 `job_get` 中的 `last_sync_operation` 查询并等待结束或核查中断。执行前停止 MCP 连接、再次核对工作区，并按 `cwd` 依次运行 `argv`，任何一步失败立即停止。计划固定检查到的提交，使用 `git fetch`、`git merge --ff-only` 与现有虚拟环境中的 pip，依赖仍遵循仓库锁定文件。有未保存改动、非 `main` 分支、非官方 origin 或分叉时不生成自动更新命令；普通非 editable 安装需按第 2 节重新安装。失败后修复问题再重启服务，不把安装失败当作更新成功。
 
-旧版没有这些工具，需要先按以下命令手动更新一次。备份数据后更新；重启仍使用原来的配置、状态路径，并确认 `update_check`／`update_plan` 可用。
+旧版没有这些工具、更新检查仍因完整响应超限而失败，或不识别新的兼容性参数时，需要先按以下命令手动更新一次。执行前人工核对目标工具目录及 batch／advanced 选择；备份数据后更新，重启仍使用原来的配置、状态路径，并确认 `server_version`／`update_check`／`update_plan` 可用。
 
 停止客户端中的本服务，备份 `clusters.toml` 和**整个状态目录**（包含数据库、输入快照、输出及归档），再进入原安装的 repo 更新：
 
