@@ -225,7 +225,7 @@ OpenCode 的 `timeout` 是工具发现超时（毫秒）；长耗时调用的执
 
 需要 agent 退出后仍能推进完整任务时，先在 job_submission_plan 中明确批准 auto_submit／auto_sync 及回传、清理范围，再 job_authorize、job_lifecycle_start、monitor_start。用 job_lifecycle_get 读取持久进度和 pending_action；遇到 needs_attention 检查 failed_step 后 job_lifecycle_resume，已确认作业不重交。调度状态、应用判据和同步结果分别返回；无判据为 unverified，失败保留诊断数据，自动远程清理还要求共享保留声明全部释放，并在调度成功、判据通过且输出校验后执行。详见 [计算生命周期与恢复](docs/LIFECYCLE.md)。
 
-每个新会话先调用 `update_check`，若 `update_available=true`，向用户提示上游提交并用 `update_plan` 获取更新命令；网络失败代表未知，不应说已是最新。然后从客户端调用 `settings_get`、`cluster_list`、`cluster_check`、`cluster_info`。`settings_get` 暴露完整设置模板、配置路径和状态路径；`cluster_configure` 可持久化更新集群，立即作用于当前服务。
+每个新会话先调用 `update_check`，若 `update_available=true`，向用户提示上游提交并用 `update_plan` 预览兼容性；决定更新时用 `save_plan=true` 保存独立执行计划。网络失败代表未知，不应说已是最新。然后从客户端调用 `settings_get`、`cluster_list`、`cluster_check`、`cluster_info`。`settings_get` 暴露完整设置模板、配置路径和状态路径；`cluster_configure` 可持久化更新集群，立即作用于当前服务。
 
 以下为安装验收或明确手动诊断的低层流程，使用 CLI 或 advanced 工具模式；日常默认使用上面的 batch。用户授权测试计算后，使用符合目标队列的微型脚本（[LSF 示例](examples/hello-lsf/job.sh)、[Slurm 示例](examples/hello-slurm/job.sh)）：
 
@@ -343,22 +343,31 @@ systemctl --user daemon-reload
 
 ## 7. 更新与旧版本迁移
 
-MCP 提供 `update_check(force=false, max_age_seconds=86400, timeout=10)` 和 `update_plan`。前者通过公开 GitHub HTTPS API 比较本地提交与上游 `main`，后者还接受可选的 `selected_tool_profile="batch"|"advanced"`，返回兼容性摘要与带 `argv`、`cwd` 的有序命令，不直接执行更新。当前版本号可能不变，因此以提交而非版本号判断更新。检查结果保存在指定状态目录的 `update-check.json`，默认一天复用；服务启动不主动联网。MCP 会向客户端提供会话检查指引，实际提示依赖 agent 调用工具，不是桌面推送通知。
+MCP 提供 `update_check(force=false, max_age_seconds=86400, timeout=10)` 和 `update_plan`。前者通过公开 GitHub HTTPS API 比较本地提交与上游 `main`；后者接受 `selected_tool_profile="batch"|"advanced"` 和 `save_plan=false`，返回兼容性摘要、固定提交及独立执行计划，不在 MCP 连接内安装。当前版本号可能不变，因此以提交而非版本号判断更新。检查结果保存在指定状态目录的 `update-check.json`，默认一天复用；服务启动不主动联网。会话提示依赖 agent 调用工具。
 
 更新查询使用轻量引用及不附带文件差异的分页比较，每个响应最多读取 1 MiB。失败时 `update_available=null`；按 `error_code`、`retryable` 和 `suggested_action` 处理，限流时遵守 `retry_after_seconds`。响应过大或格式错误不能靠反复重试解决。`last_successful_check` 只是带时间、`stale=true` 和 `same_installation` 标记的旧证据，不代表本次已验证或已是最新；失败不覆盖原成功缓存。计划同时提供文字 `blockers` 和结构化 `blocker_details`。
 
 ```bash
 /ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/clusters.toml --state-dir /ABS/HPC_MCP/state update-check
-/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/clusters.toml --state-dir /ABS/HPC_MCP/state update-plan --force --selected-tool-profile batch
+/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/clusters.toml --state-dir /ABS/HPC_MCP/state update-plan --force --selected-tool-profile batch --save-plan
 ```
 
 示例明确选择升级后使用 batch；需要兼容手工入口时显式选择 advanced。执行前检查 `compatibility` 中的目标默认值、生效模式、隐藏／更名工具和推荐入口，不静默修改客户端启动配置。独立 CLI 无法知道客户端原来是否写了 `--tool-profile`；也可用 `--configured-tool-profile default|batch|advanced` 报告已经核实的原配置。目标元数据缺失、无效或需要手动迁移时不生成更新命令，不能把当前版本的默认值套给目标版本。
 
 用 `hpc-mcp --version` 查看简要版本，用 `hpc-mcp version --json`、MCP `server_version` 或 `settings_get.version` 查看启动时记录的提交、当前磁盘提交和工具模式来源。提交或版本变化会标记 `reload_required=true`；工作区有改动或缺少提交信息时可能返回 `null`，不保证旧进程已加载新版。重连后重新查询，而不是只看磁盘 HEAD。完整字段及元数据边界见 [升级与版本诊断](docs/UPDATES.md)。
 
-`installation_status` 查询同主机使用登记与维护阻止原因；`update_plan.coordination` 给出独立门禁入口及控制目录。先创建维护门禁，再等待同步完成和协调器 stopped、关闭相关连接，并在独占窗口内执行已审阅的升级计划；新工作会被拒绝，已有同步可结束，远程作业不取消。门禁及失败恢复不会按超时自动解锁。自动执行器尚未提供，具体协调步骤和首次旧版本迁移限制见 [安装协调](docs/INSTALLATION_CONTROL.md)。
+`installation_status` 查询同主机使用登记与维护阻止原因。`execution_plan.available=true` 且保存成功后，审阅 `execution_plan_path` 和精确 `review_token`，通过独立执行器升级：
 
-agent 应检查 `ok`、`blockers`、`commands`；存在启动中／运行中／停止中的协调器或 queued／running 同步 worker 时更新计划会阻止安装，先停止协调器或托管服务并确认 stopped，再通过 `job_get` 中的 `last_sync_operation` 查询并等待结束或核查中断。执行前停止 MCP 连接、再次核对工作区，并按 `cwd` 依次运行 `argv`，任何一步失败立即停止。计划固定检查到的提交，使用 `git fetch`、`git merge --ff-only` 与现有虚拟环境中的 pip，依赖仍遵循仓库锁定文件。有未保存改动、非 `main` 分支、非官方 origin 或分叉时不生成自动更新命令；普通非 editable 安装需按第 2 节重新安装。失败后修复问题再重启服务，不把安装失败当作更新成功。
+```bash
+/ABS/HPC_MCP/repo/.venv/bin/python -m hpc_mcp.upgrade apply --plan /ABS/PLAN.json --dry-run
+/ABS/HPC_MCP/repo/.venv/bin/python -m hpc_mcp.upgrade apply --plan /ABS/PLAN.json \
+  --review-token TOKEN --confirmation-note '用户已确认固定版本更新' \
+  --backup-dir /ABS/BACKUPS/upgrade-001
+```
+
+执行器协调停止新工作、等待同步与协调器收尾，并等待用户关闭相关 MCP 连接；持有独占锁后备份环境、完整状态、SQLite、配置、旧提交及依赖清单，再执行固定 fetch／ff-only／锁定依赖安装。已有远程作业继续运行。只有 active_sync／active_coordinator 阻止时，顶层 ok 可能为 false 而独立计划仍可用于协调收尾；其他阻止原因先解决。有本地修改、分叉、非官方来源、未知恢复协议或必须 full 验收时不自动执行。
+
+失败保留持久日志与启动标记，用 status／resume／abort／rollback 显式处理；代码／环境回退不覆盖新增任务历史或配置。备份不自动清理。安装完成仍需用原绝对配置／状态路径和已审阅模式重连，核验 server_version；不会自动重交任务、恢复监控或宣称客户端已重载。完整命令和恢复入口见 [升级执行器](docs/UPGRADE_EXECUTOR.md)，门禁及首次迁移边界见 [安装协调](docs/INSTALLATION_CONTROL.md)。16E 的 SDK／历史兼容等分级验收尚待实施。
 
 旧版没有这些工具、更新检查仍因完整响应超限而失败，或不识别新的兼容性参数时，需要先按以下命令手动更新一次。执行前人工核对目标工具目录及 batch／advanced 选择；备份数据后更新，重启仍使用原来的配置、状态路径，并确认 `server_version`／`update_check`／`update_plan` 可用。
 

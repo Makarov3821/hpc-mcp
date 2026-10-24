@@ -10,6 +10,8 @@ clusters.toml.lock
 .clusters-*
 .hpc-mcp/
 .hpc-mcp-sync/
+.hpc-mcp-upgrade.json
+.hpc-mcp-environment-*/
 # Legacy local state (keep private during migration)
 .xn02/
 

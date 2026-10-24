@@ -343,6 +343,11 @@ class InstallationControl:
     def acquire(self, kind, state=None, config=None, drain_only=False, reserved=False):
         state = canonical(state) if state else None
         config = canonical(config) if config else None
+        from .upgrade_support import recovery_check, UpgradeError
+        try:
+            recovery_check(self.installation, self.environment, state)
+        except UpgradeError as error:
+            raise GuardError(error.code, str(error)) from None
         if state and (self.root.is_relative_to(state) or Path(state).is_relative_to(self.root)):
             raise GuardError('invalid_control_root', 'Separate control files from task state.')
         identity = process_identity()
@@ -589,7 +594,7 @@ class InstallationControl:
                 raise
         failed = True
         try:
-            yield gate
+            yield dict(gate, exclusive_fds=tuple(descriptors))
             failed = False
         finally:
             try:
@@ -630,6 +635,11 @@ class InstallationControl:
                 _write(self.root / 'gates' / (self.id + '.json'), gate)
             elif action in ('cancel', 'reopen'):
                 (self.root / 'gates' / (self.id + '.json')).unlink()
+                directory = os.open(self.root / 'gates', os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
             else:
                 raise ValueError('action must be cancel, recover or reopen')
         return {'ok': True, 'action': action, 'upgrade_verified': False,
@@ -645,6 +655,12 @@ class UseLease:
         self.transferred = False
 
     def draining(self):
+        from .upgrade_support import recovery_check, UpgradeError
+        try:
+            recovery_check(self.record['installation'], self.record['environment'],
+                           self.record['state_dir'])
+        except UpgradeError:
+            return True
         with self.control.mutex():
             return any(self.control.related(g, self.record['installation'],
                 self.record['environment'], self.record['state_dir'])
@@ -767,6 +783,7 @@ def current_status():
     return {'enforced': True, 'protocol': PROTOCOL, 'lease_id': _current.record['lease_id'],
             'control_dir': str(_current.control.root),
             'installation': _current.control.installation,
+            'environment': _current.control.environment,
             'draining': _current.draining()}
 
 

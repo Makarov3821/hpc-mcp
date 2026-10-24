@@ -52,13 +52,15 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
          'Tool catalog: advanced. Manual compatibility tools are available, but daily calculations '
          'still default to the batch route. ') +
         "At session start, call update_check once and tell the user if an update is available. "
-        "An unavailable check means unknown, not up to date. Use update_plan for upgrade commands; "
+        "An unavailable check means unknown, not up to date. Prefer update_plan(save_plan=true) "
+        "and the standalone hpc_mcp.upgrade executor when execution_plan.available; "
         "Read its compatibility summary before upgrading; never silently select advanced or rewrite "
         "client configuration. server_version distinguishes startup identity from disk state. "
         "installation_status reports cooperating local users and maintenance blockers. "
         "Pending maintenance rejects new work; close related client connections after draining "
         "background operations. Maintenance never cancels remote scheduler jobs. "
-        "stop the coordinator, inspect active sync operations and stop this MCP connection before executing them externally, then restart with the same "
+        "Inspect active sync operations and close this MCP connection while the executor drains "
+        "related users, then restart with the same "
         "absolute config and state paths. Never reset local changes or resubmit jobs for an update. "
         "Monitoring is explicit opt-in: never start it or enable cleanup without an intended policy. "
         "All uploads/submissions require exact-plan authorization. batch_start applies it internally; "
@@ -128,7 +130,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
             return server.tool(**metadata)(protect(function, read_only))
         return register
     templates = TemplateService(jobs)
-    updates = UpdateService(jobs.history.root, runtime=runtime)
+    updates = UpdateService(jobs.history.root, runtime=runtime, config_path=jobs.config_path)
     gaussian = GaussianService(jobs)
     monitor = MonitorService(jobs)
     profiles = ProfileService(service, jobs)
@@ -858,18 +860,21 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
     @tool()
     def update_plan(force: bool = False, max_age_seconds: int = 86400,
                     timeout: int = 10,
-                    selected_tool_profile: Literal['batch', 'advanced'] | None = None) -> dict[str, Any]:
-        """Return pinned fast-forward Git/pip commands for a clean official main checkout.
+                    selected_tool_profile: Literal['batch', 'advanced'] | None = None,
+                    save_plan: bool = False) -> dict[str, Any]:
+        """Preview a pinned upgrade; optionally save a private standalone execution plan.
 
-        Run commands externally in order after stopping the MCP connection; stop on failure.
-        Never executes the plan. blocker_details provides structured reasons alongside
+        Prefer execution_plan.available and save_plan=true, then run hpc_mcp.upgrade
+        externally after reviewing its exact token. Only active sync/coordinator blockers
+        may be drained by that executor. Never executes the plan. blocker_details provides
+        structured reasons alongside
         blockers; do not treat all upstream failures as offline. Restart with the same
         config/state paths afterwards.
         Compatibility is read from the pinned target, not inferred from this server's
         defaults. selected_tool_profile only previews a choice; client config is unchanged.
         """
         return updates.plan(force, max_age_seconds, timeout,
-                            selected_tool_profile=selected_tool_profile)
+                            selected_tool_profile=selected_tool_profile, save_plan=save_plan)
 
     @tool()
     def handler_runner_status(probe: bool = True) -> dict[str, Any]:
@@ -911,7 +916,8 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
                     "protocol": 1, "scope": "same-host cooperative Linux processes",
                     "new_work_during_drain": False, "existing_sync_workers_finish": True,
                     "remote_jobs_cancelled": False, "automatic_stale_gate_expiry": False,
-                    "executor_implemented": False},
+                    "executor_implemented": True, "executor_module": "hpc_mcp.upgrade",
+                    "durable_recovery_protocol": 1, "automatic_task_state_restore": False},
                 'approval': jobs.history.approvals.describe(),
                 'history': {'telemetry_events_per_run': 1000, 'event_page_default': 100,
                             'archive_max_events': 1000, 'archive_max_bytes': 16 * 1024 ** 2},
@@ -1007,9 +1013,15 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
                                              "suggested_action", "http_status",
                                              "retry_after_seconds", "max_response_bytes"],
                             "version_tool": "server_version",
-                            "plan_options": {"selected_tool_profile": None,
+                            "plan_options": {"selected_tool_profile": None, "save_plan": False,
                                              "tool_profiles": ['batch', 'advanced'],
                                              "changes_client_configuration": False},
+                            "executor": {"module": "hpc_mcp.upgrade",
+                                "plan_path_field": "execution_plan_path",
+                                "durable_recovery_protocol": 1,
+                                "verification": "code, dependencies and data preservation",
+                                "full_verification_available": False,
+                                "client_reload_verified": False},
                             "target_metadata": {"path": METADATA_PATH,
                                 "schema_version": 1, "max_file_bytes": MAX_METADATA_BYTES,
                                 "max_response_bytes": MAX_METADATA_RESPONSE_BYTES,

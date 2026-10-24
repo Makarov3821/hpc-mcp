@@ -1,6 +1,6 @@
 # 升级兼容性与版本诊断
 
-MCP 查询上游、解释迁移差异并生成固定提交的 Git／pip 计划。安装级登记与门禁已实现，执行前需要先协调停机并持有独占窗口；固定计划的独立执行器及 quick／full 验收仍待 16D／16E。门禁操作和首次旧版迁移边界见 [安装协调](INSTALLATION_CONTROL.md)。
+MCP 查询上游、解释迁移差异并生成固定提交计划。安装级登记、门禁及独立备份／升级／恢复执行器已实现；分级 quick／full 验收仍待 16E。日常操作见 [独立执行器](UPGRADE_EXECUTOR.md)，协调协议和首次旧版迁移边界见 [安装协调](INSTALLATION_CONTROL.md)。
 
 ## 确认进程实际记录的版本
 
@@ -27,7 +27,7 @@ MCP 握手版本包含启动短 SHA，适用时含 `.dirty`。磁盘 HEAD 前进
 
 ## 预览工具模式迁移
 
-MCP `update_plan(force=false, max_age_seconds=86400, timeout=10, selected_tool_profile=null)` 使用本服务实际记录的启动模式。没有显式 override 时采用目标声明的默认值；原启动显式指定 batch／advanced 时保留该值。selected_tool_profile 是本次预览的明确选择，不改变当前模式或客户端文件。
+MCP `update_plan(force=false, max_age_seconds=86400, timeout=10, selected_tool_profile=null, save_plan=false)` 使用本服务实际记录的启动模式。没有显式 override 时采用目标声明的默认值；原启动显式指定 batch／advanced 时保留该值。selected_tool_profile 是本次预览的明确选择，不改变当前模式或客户端文件。save_plan=true 时将可执行计划保存到状态目录，后续用独立执行器处理，不在 MCP 连接内安装。
 
 独立 CLI 无法读取其他客户端的实际启动参数，因此不把“未传参数”解释成“客户端使用默认值”：
 
@@ -64,5 +64,7 @@ hpc-mcp --config /ABS/clusters.toml --state-dir /ABS/state \
 目标缺失元数据、格式／schema 不支持或读取失败时保留 unknown／invalid 及具体原因。成功的 SHA／关系查询缓存不充当兼容性证明，兼容性失败不污染该缓存；每次生成计划重新读取固定目标元数据。需要手动迁移、Python 不满足或本进程磁盘身份已经变化时也阻止生成命令。旧版本没有元数据时应人工审阅升级，不绕过检查或凭当前默认值补造目标信息。
 
 旧客户端内的更新工具不会自动获得本节的新逻辑。首次从缺少该能力或检查已损坏的版本升级，应按 README 的手工迁移流程先核对工具模式、停止相关连接和后台操作、备份后快进更新，再用新连接验收；不能声称旧进程已受新协议保护。
+
+installation_control_protocol 和 upgrade_recovery_protocol 声明目标启动锁／持久恢复标记协议；旧元数据缺省为 0，仍可预览迁移，但独立执行器要求兼容的 1，不能凭当前实现补造目标能力。full_verification_required=true 的目标在 16E 实施前不自动执行。
 
 日常 update_check 最多两次轻量请求、每次最多 1 MiB；update_plan 最多另发一次有界元数据请求。timeout 作用于每个请求。已有版本检查的结构化失败原因、旧缓存标记和固定提交／快进约束继续有效。

@@ -1,5 +1,7 @@
 {
   "schema_version": 1,
+  "installation_control_protocol": 1,
+  "upgrade_recovery_protocol": 1,
   "package_version": "0.1.0",
   "default_tool_profile": "batch",
   "supported_tool_profiles": [

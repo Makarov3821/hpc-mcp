@@ -53,6 +53,9 @@ def parse_metadata(raw):
     for key in ("manual_migration_required", "full_verification_required"):
         if type(value.get(key)) is not bool:
             raise ValueError("invalid verification requirement")
+    for key in ('installation_control_protocol', 'upgrade_recovery_protocol'):
+        if type(value.get(key, 0)) is not int or not 0 <= value.get(key, 0) <= 100:
+            raise ValueError('invalid upgrade protocol')
     if value.get("dynamic_prepare_tools_profile") not in profiles:
         raise ValueError("invalid application tool visibility")
     notes = value.get("migration_notes")
@@ -65,7 +68,9 @@ def parse_metadata(raw):
         "advanced_only_tools", "recommended_calculation_tools", "minimum_python",
         "manual_migration_required", "full_verification_required", "dynamic_prepare_tools_profile",
         "migration_notes")}
-    return {**parsed, "renamed_tools": renamed}
+    return {**parsed, "renamed_tools": renamed,
+            'installation_control_protocol': value.get('installation_control_protocol', 0),
+            'upgrade_recovery_protocol': value.get('upgrade_recovery_protocol', 0)}
 
 
 def local_metadata():

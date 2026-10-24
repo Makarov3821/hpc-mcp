@@ -207,10 +207,11 @@ def _comparison(response, base):
 
 
 class UpdateService:
-    def __init__(self, state_dir: str | Path, runtime=None):
+    def __init__(self, state_dir: str | Path, runtime=None, config_path=None):
         self.root = Path(state_dir).expanduser().absolute()
         self.cache = self.root / "update-check.json"
         self.runtime = runtime
+        self.config_path = config_path
         self.startup_metadata = runtime.metadata if runtime else local_metadata()
 
     def cached(self) -> dict | None:
@@ -292,7 +293,9 @@ class UpdateService:
 
     def plan(self, force: bool = False, max_age_seconds: int = DEFAULT_MAX_AGE,
              timeout: int = 10, configured_tool_profile: str | None = None,
-             selected_tool_profile: str | None = None) -> dict:
+             selected_tool_profile: str | None = None, save_plan: bool = False) -> dict:
+        if type(save_plan) is not bool:
+            raise ValueError('save_plan must be boolean')
         if configured_tool_profile not in (None, "default", "batch", "advanced"):
             raise ValueError("configured_tool_profile must be default, batch or advanced")
         if selected_tool_profile not in (None, "batch", "advanced"):
@@ -391,22 +394,47 @@ class UpdateService:
         if guard.get('control_dir'):
             admin += ['--control-dir', guard['control_dir']]
         admin += ['--state-dir', str(self.root)]
+        from .upgrade_plans import execution_plan
+        drainable = {'active_coordinator', 'active_sync'}
+        executable = (execution_plan(local, target, migration, self.root, self.config_path, guard)
+                      if check.get('update_available') and all(
+                          item['error_code'] in drainable for item in blocker_details) else {
+                          'available': False, 'error': 'plan_not_executable',
+                          'message': 'Resolve source/compatibility blockers or verify an available update.'})
+        saved = None
+        if save_plan and executable['available']:
+            from .upgrade_support import atomic, private_read
+            folder = self.root / 'upgrade-plans'
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            import stat
+            if folder.is_symlink() or folder.stat().st_uid != os.getuid() \
+                    or stat.S_IMODE(folder.stat().st_mode) & 0o077:
+                raise ValueError('upgrade plan directory must be private and owned')
+            path = folder / (executable['review_token'] + '.json')
+            envelope = {k: executable[k] for k in ('plan', 'review_token')}
+            if path.exists() or path.is_symlink():
+                if private_read(path) != envelope:
+                    raise ValueError('saved upgrade plan changed; inspect it before continuing')
+            else:
+                atomic(path, envelope)
+            saved = str(path)
         return {"ok": not blockers, "check": check, "blockers": blockers,
                 "blocker_details": blocker_details,
                 "version": version, "compatibility": migration,
+                'execution_plan': executable, 'execution_plan_path': saved,
                 "coordination": {"protocol": 1, "guard_enforced_for_this_process": guard.get('enforced', False),
                     "status_tool": "installation_status", "admin_argv_prefix": admin,
                     "gate_required_before_execution": True, "exclusive_window_required": True,
-                    "automatic_process_termination": False, "executor_implemented": False,
+                    "automatic_process_termination": False, "executor_implemented": True,
                     "legacy_processes_require_inspection": True},
                 "commands": commands, "execute_in_order": True,
                 "stop_on_error": True, "restart_required": bool(commands),
                 "notes": ["Stop the MCP client connection before running these commands; recheck local changes first.",
                           "Keep the same absolute config/state paths when restarting; history and snapshots are retained.",
                           "Commands are a plan only. This tool never fetches, installs or restarts the server."]
-                         + ["Enter an installation maintenance gate, drain every related client and "
-                            "background operation, and hold the exclusive window before executing "
-                            "Git/pip. Use the standalone guard for inspection; no automatic executor exists yet."]
+                         + ["Use the saved execution plan with the standalone upgrade executor; "
+                            "it drains clients and holds the exclusive maintenance window. "
+                            "Blocked legacy Git/pip command lists must never be run independently."]
                          + (["Target requires full verification after installation; "
                              "do not report the upgrade complete before it passes."]
                             if migration.get("full_verification_required") else [])}
