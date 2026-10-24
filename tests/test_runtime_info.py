@@ -88,7 +88,8 @@ class RuntimeInfoTests(unittest.TestCase):
             self.assertEqual(value['process']['tool_profile']['source'], 'not_applicable')
             display = subprocess.run(base + ['--version'], capture_output=True,
                                      text=True, check=True).stdout
-            self.assertTrue(display.startswith('hpc-mcp 0.1.0 ('), display)
+            self.assertTrue(display.startswith(
+                'hpc-mcp ' + value['process']['installation']['version'] + ' ('), display)
             self.assertFalse(state.exists())
 
     def test_source_version_survives_missing_git(self):

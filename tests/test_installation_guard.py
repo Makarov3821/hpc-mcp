@@ -1,5 +1,6 @@
 """Real local lock, handoff, bootstrap and crash recovery tests; no remote services."""
 
+import asyncio
 import fcntl
 import json
 import os
@@ -501,7 +502,14 @@ class InstallationDrainProtocolTests(unittest.IsolatedAsyncioTestCase):
                         capture_output=True, text=True, timeout=10)
                     self.assertEqual(blocked.returncode, 75)
                     self.assertEqual(json.loads(blocked.stderr)['error'], 'upgrade_pending')
-                self.assertTrue(control.status()['ready_for_exclusive'], control.status())
+                # SDK transport shutdown can return before its child releases kernel leases.
+                # Wait for observed release; never infer quiescence from the client context alone.
+                deadline = time.monotonic() + 5
+                status = control.status()
+                while not status['ready_for_exclusive'] and time.monotonic() < deadline:
+                    await asyncio.sleep(0.03)
+                    status = control.status()
+                self.assertTrue(status['ready_for_exclusive'], status)
                 with control.exclusive(token):
                     blocked = subprocess.run([python, '-m', 'hpc_mcp', '--version'],
                         env=env, cwd=root, capture_output=True, text=True, timeout=10)

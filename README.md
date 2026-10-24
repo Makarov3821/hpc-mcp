@@ -2,6 +2,8 @@
 
 项目仓库：[Makarov3821/hpc-mcp](https://github.com/Makarov3821/hpc-mcp)。
 
+当前版本 **0.1.1**，更新与迁移说明见 [变更记录](CHANGELOG.md)。旧安装保留原配置和整个状态目录，首次迁移按第 7 节执行。
+
 这是供 Codex、OpenCode 等 agent 使用的本地 stdio MCP 服务。通过用户已有的 SSH 配置管理 LSF／Slurm 集群：环境检查、队列查询、普通批处理作业提交、历史、状态、日志、取消和结果同步。
 
 **Agent 按本指南完成安装、注册、集群引导和验收。** MCP 服务不调用模型 API，不需要 OpenAI API key。完整参数见 [接口参考](docs/REFERENCE.md)，目标集群验收见 [测试清单](docs/PLUGIN_TESTING.md)。
