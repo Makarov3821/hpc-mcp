@@ -56,6 +56,11 @@ def parse_metadata(raw):
     for key in ('installation_control_protocol', 'upgrade_recovery_protocol'):
         if type(value.get(key, 0)) is not int or not 0 <= value.get(key, 0) <= 100:
             raise ValueError('invalid upgrade protocol')
+    checks = value.get('required_upgrade_checks', [])
+    if not isinstance(checks, list) or any(not isinstance(c, str) for c in checks) \
+            or len(checks) != len(set(checks)) \
+            or set(checks) - {'history', 'sdk', 'dependencies', 'handler_runner', 'full'}:
+        raise ValueError('unknown required upgrade checks')
     if value.get("dynamic_prepare_tools_profile") not in profiles:
         raise ValueError("invalid application tool visibility")
     notes = value.get("migration_notes")
@@ -69,6 +74,7 @@ def parse_metadata(raw):
         "manual_migration_required", "full_verification_required", "dynamic_prepare_tools_profile",
         "migration_notes")}
     return {**parsed, "renamed_tools": renamed,
+            'required_upgrade_checks': checks,
             'installation_control_protocol': value.get('installation_control_protocol', 0),
             'upgrade_recovery_protocol': value.get('upgrade_recovery_protocol', 0)}
 
@@ -163,6 +169,7 @@ def compatibility(target, current_profile, current_metadata, selected=None):
                   minimum_python=metadata["minimum_python"],
                   manual_migration_required=metadata["manual_migration_required"],
                   full_verification_required=metadata["full_verification_required"],
+                  required_upgrade_checks=metadata.get('required_upgrade_checks', []),
                   target_package_version=metadata["package_version"])
     result["behavior_changes"].extend(metadata["migration_notes"])
     if previous and effective and previous != effective:

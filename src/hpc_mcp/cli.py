@@ -31,6 +31,7 @@ def _main():
     version = sub.add_parser('version', help='Show process and disk identity without network access')
     version.add_argument('--json', action='store_true', help='Return structured version diagnostics')
     sub.add_parser("list")
+    sub.add_parser('upgrade-report').add_argument('transaction_dir')
     sub.add_parser('approval-status')
     approval_request = sub.add_parser('approval-request')
     approval_request.add_argument('approval_action')
@@ -137,6 +138,7 @@ def _main():
         update.add_argument("--max-age-seconds", type=int, default=86400)
         update.add_argument("--timeout", type=int, default=10)
         if action == 'update-plan':
+            update.add_argument('--verification', choices=('quick', 'full'), default='quick')
             update.add_argument('--save-plan', action='store_true')
             update.add_argument('--configured-tool-profile', choices=('default', 'batch', 'advanced'),
                 help='Report the existing client startup override; omitted means unknown')
@@ -569,12 +571,17 @@ def _main():
             from .gaussian import gaussian_inspect
             print(json.dumps(gaussian_inspect(args.input_file), ensure_ascii=False, indent=2))
             return
+        if args.action == 'upgrade-report':
+            from .upgrade_report import report
+            print(json.dumps(report(args.transaction_dir), ensure_ascii=False, indent=2))
+            return
         if args.action in ("update-check", "update-plan"):
             from .updates import UpdateService
             updates = UpdateService(args.state_dir, runtime=runtime, config_path=args.config)
             method = updates.check if args.action == "update-check" else updates.plan
             options = ({"configured_tool_profile": args.configured_tool_profile,
-                        "selected_tool_profile": args.selected_tool_profile, "save_plan": args.save_plan}
+                        "selected_tool_profile": args.selected_tool_profile, "save_plan": args.save_plan,
+                        "verification": args.verification}
                        if args.action == 'update-plan' else {})
             data = method(args.force, args.max_age_seconds, args.timeout, **options)
             print(json.dumps(data, ensure_ascii=False, indent=2))

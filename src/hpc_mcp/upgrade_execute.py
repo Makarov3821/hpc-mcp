@@ -9,6 +9,7 @@ import time
 from .installation_guard import InstallationControl, GuardError, PROTOCOL
 from .upgrade_backup import backup, preservation, restore_environment, size, estimate
 from .upgrade_metadata import METADATA_PATH, parse_metadata
+from .upgrade_acceptance import verify as acceptance_verify
 from .upgrade_support import (
     MARKER, RECOVERY_PROTOCOL, UpgradeError, atomic, available_space, command,
     file_hash, git, preflight, private_read, validate_plan,
@@ -121,13 +122,14 @@ class Runner:
             raise UpgradeError('target_incompatible', 'Target needs a different runtime or a manual migration.')
         if self.plan['tool_profile'] not in metadata['supported_tool_profiles']:
             raise UpgradeError('target_incompatible', 'Target does not support the reviewed tool profile.')
+        if (metadata['full_verification_required'] or
+                'full' in metadata.get('required_upgrade_checks', [])) \
+                and self.plan.get('verification', 'quick') != 'full':
+            raise UpgradeError('full_verification_required', 'Fetched target requires an explicit full plan.')
         self.stage('target_verified')
 
     def verify(self, evidence, expected):
-        if git(self.plan, 'rev-parse', 'HEAD') != expected:
-            raise UpgradeError('verification_failed', 'Installed commit does not match the fixed target.')
-        self.run([self.plan['python']['path'], '-I', '-m', 'pip', 'check'], 'dependency_check')
-        preservation(self.plan, evidence)
+        acceptance_verify(self, evidence, expected)
         self.stage('verified', verified=True)
 
     def execute(self, action='apply', timeout=300, reserve=64 * 1024 * 1024):
@@ -148,8 +150,9 @@ class Runner:
                 raise UpgradeError('transaction_complete', 'This transaction is already complete.')
             if action == 'abort' and self.value.get('mutation_started'):
                 raise UpgradeError('rollback_required', 'Installation changed; use rollback or resume instead of abort.')
-            if self.plan['full_verification_required'] and action != 'abort':
-                raise UpgradeError('full_verification_unavailable', 'Target requires full verification; use a supported manual flow until Phase 16E.')
+            if self.plan['full_verification_required'] and action == 'apply' \
+                    and self.plan.get('verification', 'quick') != 'full':
+                raise UpgradeError('full_verification_required', 'Target requires an explicit full verification plan.')
             if action == 'rollback' and self.value.get('complete'):
                 if self.value.get('outcome') != 'installed':
                     raise UpgradeError('transaction_complete', 'Only an installed transaction can be rolled back.')
@@ -251,6 +254,9 @@ class Runner:
                 'error': self.value.get('error_code'), 'message': self.value.get('message'),
                 'installation_complete': self.value.get('installation_complete', False),
                 'client_reload_verified': False, 'task_state_restored': False,
+                'verification_report': self.value.get('verification_report'),
+                'verification_status': self.value.get('verification_status'),
+                'verification': self.plan.get('verification', 'quick'),
                 'restart': {'python': self.plan['python']['path'], 'configs': self.plan['configs'],
                             'states': self.plan['states'], 'tool_profile': self.plan['tool_profile']},
                 'next_step': 'Reconnect the MCP client and verify server_version startup SHA.'

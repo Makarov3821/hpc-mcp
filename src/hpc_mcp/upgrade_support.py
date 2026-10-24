@@ -13,7 +13,8 @@ import sys
 import time
 
 MARKER = '.hpc-mcp-upgrade.json'
-RECOVERY_PROTOCOL = 1
+# Protocol 2 requires acceptance before reopening; v1 executors only checked dependencies.
+RECOVERY_PROTOCOL = 2
 PROTECTED_FDS = ()
 OFFICIAL = {'https://github.com/Makarov3821/hpc-mcp',
             'https://github.com/Makarov3821/hpc-mcp.git',
@@ -177,9 +178,11 @@ def validate_plan(envelope):
     required = {'schema_version', 'installation', 'environment', 'control_dir', 'source_commit',
                 'target_commit', 'target_metadata_sha256', 'origin', 'branch', 'python', 'git',
                 'states', 'configs', 'tool_profile', 'minimum_python', 'full_verification_required'}
-    if set(plan) != required or type(plan['schema_version']) is not int \
+    if set(plan) - {'verification'} != required or type(plan['schema_version']) is not int \
             or type(plan['full_verification_required']) is not bool:
         raise UpgradeError('invalid_plan', 'Unsupported fields or invalid execution requirements.')
+    if plan.get('verification', 'quick') not in ('quick', 'full'):
+        raise UpgradeError('invalid_plan', 'Verification must be quick or full.')
     import re
     for key in ('source_commit', 'target_commit', 'target_metadata_sha256'):
         size = 64 if key.endswith('sha256') else 40

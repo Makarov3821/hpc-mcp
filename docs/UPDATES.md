@@ -1,6 +1,6 @@
 # 升级兼容性与版本诊断
 
-MCP 查询上游、解释迁移差异并生成固定提交计划。安装级登记、门禁及独立备份／升级／恢复执行器已实现；分级 quick／full 验收仍待 16E。日常操作见 [独立执行器](UPGRADE_EXECUTOR.md)，协调协议和首次旧版迁移边界见 [安装协调](INSTALLATION_CONTROL.md)。
+MCP 查询上游、解释迁移差异并生成固定提交计划。安装级登记、门禁、独立备份／升级／恢复和 quick／full 分级验收已实现。日常操作见 [独立执行器](UPGRADE_EXECUTOR.md)，协调协议和首次旧版迁移边界见 [安装协调](INSTALLATION_CONTROL.md)。
 
 ## 确认进程实际记录的版本
 
@@ -27,7 +27,7 @@ MCP 握手版本包含启动短 SHA，适用时含 `.dirty`。磁盘 HEAD 前进
 
 ## 预览工具模式迁移
 
-MCP `update_plan(force=false, max_age_seconds=86400, timeout=10, selected_tool_profile=null, save_plan=false)` 使用本服务实际记录的启动模式。没有显式 override 时采用目标声明的默认值；原启动显式指定 batch／advanced 时保留该值。selected_tool_profile 是本次预览的明确选择，不改变当前模式或客户端文件。save_plan=true 时将可执行计划保存到状态目录，后续用独立执行器处理，不在 MCP 连接内安装。
+MCP `update_plan(force=false, max_age_seconds=86400, timeout=10, selected_tool_profile=null, save_plan=false, verification="quick")` 使用本服务实际记录的启动模式。没有显式 override 时采用目标声明的默认值；原启动显式指定 batch／advanced 时保留该值。selected_tool_profile 是本次预览的明确选择，不改变当前模式或客户端文件。save_plan=true 时将可执行计划保存到状态目录，后续用独立执行器处理，不在 MCP 连接内安装。verification 可明确选择 full；CLI 对应 --verification quick|full，选择被纳入精确计划 token。
 
 独立 CLI 无法读取其他客户端的实际启动参数，因此不把“未传参数”解释成“客户端使用默认值”：
 
@@ -51,7 +51,7 @@ hpc-mcp --config /ABS/clusters.toml --state-dir /ABS/state \
 - target_package_version、target_default_tool_profile、target_effective_tool_profile。
 - hidden_tools、newly_hidden_tools、renamed_tools、dynamic_prepare_tools_profile；旧版本目录不明确时新增隐藏列表保持 null。重命名声明只作展示，不在当前进程注册别名。
 - recommended_entrypoints、compatibility_startup_option 和 target_startup_option。切换时保留现有 Python、绝对配置／状态路径及其他启动参数，不能只复制 serve 子参数丢弃其他设置。
-- minimum_python、manual_migration_required、full_verification_required、behavior_changes、client_reload_required。
+- minimum_python、manual_migration_required、full_verification_required、required_upgrade_checks、behavior_changes、client_reload_required。
 
 `client_config_modified=false`、`task_data_migrated=false` 表明本次只读预览；不会迁移、重新准备或重交历史任务。当前 batch 隐藏手工准备／提交／同步与进阶工作流入口，日常一张或多张输入均使用 batch_plan／batch_start／batch_status；需要手工兼容入口时显式选择 advanced。动态应用 prepare 工具也只在 advanced 中发现，已注册 handler 仍可通过 batch 使用。验收应检查选定模式与必要入口，不固定工具数量。
 
@@ -65,6 +65,10 @@ hpc-mcp --config /ABS/clusters.toml --state-dir /ABS/state \
 
 旧客户端内的更新工具不会自动获得本节的新逻辑。首次从缺少该能力或检查已损坏的版本升级，应按 README 的手工迁移流程先核对工具模式、停止相关连接和后台操作、备份后快进更新，再用新连接验收；不能声称旧进程已受新协议保护。
 
-installation_control_protocol 和 upgrade_recovery_protocol 声明目标启动锁／持久恢复标记协议；旧元数据缺省为 0，仍可预览迁移，但独立执行器要求兼容的 1，不能凭当前实现补造目标能力。full_verification_required=true 的目标在 16E 实施前不自动执行。
+installation_control_protocol 和 upgrade_recovery_protocol 声明目标启动锁／恢复执行协议；旧元数据缺省为 0，仍可预览迁移。当前要求安装锁协议 1、恢复执行协议 2，后者包含“验收通过后才开放”。16D 的协议 1 执行器不能识别必需验收声明，因此拒绝自动安装本版本，首次按 README 人工迁移；原来保存的协议 1 事务继续用自己的冻结 runner 恢复，不用新代码替换它。不能凭当前实现补造目标能力。
+
+required_upgrade_checks 可声明 history／sdk／dependencies／handler_runner／full；未知检查名称阻止计划，声明只选择内置检查，不执行元数据中的任意命令。full_verification_required=true 或要求 full 时，必须明确选择 full 计划。已保存计划缺少 verification 时按 quick 处理，不能据此绕过目标要求。
+
+重连后调用 upgrade_report(transaction_dir)，统一读取持久验收依据与当前连接的启动身份。源码、环境、配置／状态路径、完整 SHA、干净身份、工具模式和成功验收均匹配时才返回 client_reload_verified=true；该判断只覆盖当前连接，不改写 journal，也不代表所有客户端、远程连接或真实计算已经验收。单独 CLI `upgrade-report /ABS/TRANSACTION` 只读取本地报告，重载判断保持 false。
 
 日常 update_check 最多两次轻量请求、每次最多 1 MiB；update_plan 最多另发一次有界元数据请求。timeout 作用于每个请求。已有版本检查的结构化失败原因、旧缓存标记和固定提交／快进约束继续有效。

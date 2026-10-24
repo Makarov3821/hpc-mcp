@@ -1,6 +1,8 @@
 # 固定版本升级与恢复
 
-独立执行器支持同一 Linux 主机、同一用户下的官方 main 干净源码安装和专用虚拟环境。源服务须支持安装锁与持久恢复标记，目标元数据须声明兼容协议；普通 wheel 安装、未知协议、手动迁移要求或必须 full 验收的目标不自动执行。首次从旧版迁移仍按 [README](../README.md#7-更新与旧版本迁移) 人工停机、备份和安装。
+独立执行器支持同一 Linux 主机、同一用户下的官方 main 干净源码安装和专用虚拟环境。源服务须支持安装锁与持久恢复标记，目标元数据须声明兼容协议；普通 wheel 安装、未知协议或手动迁移要求不自动执行。首次从旧版迁移仍按 [README](../README.md#7-更新与旧版本迁移) 人工停机、备份和安装。
+
+当前恢复执行协议为 2，包含必需验收；16D 的协议 1 执行器会拒绝安装本版本，避免略过新要求。尚未结束的旧事务仍使用该事务内保存的冻结 runner，不覆盖恢复文件。
 
 ## 保存并审阅计划
 
@@ -11,7 +13,7 @@
   update-plan --configured-tool-profile default --save-plan
 ```
 
-原客户端显式指定模式时，将 default 换为已核实的 batch／advanced；需要改变目标模式时用 --selected-tool-profile。预览不修改客户端配置。
+原客户端显式指定模式时，将 default 换为已核实的 batch／advanced；需要改变目标模式时用 --selected-tool-profile。预览不修改客户端配置。默认 verification="quick"；要运行 full，使用 MCP update_plan(verification="full", save_plan=true) 或 CLI --verification full，重新审阅对应 token。目标声明必须 full 时不能使用 quick 自动执行。
 
 `execution_plan.available=true` 才能使用独立执行器。`execution_plan_path` 指向状态目录中私有的 upgrade-plans/TOKEN.json，固定源码／目标完整 SHA、元数据摘要、官方来源、Python／Git、控制目录、已知配置／状态范围和目标工具模式。新增使用范围或配置变化后重新生成计划。只有 active_sync／active_coordinator 等待收尾时，顶层 ok 可能为 false 而独立计划仍可用；其他阻止原因必须先解决。
 
@@ -61,8 +63,21 @@ rollback 先备份当前配置和任务状态，只恢复代码和虚拟环境�
 
 ## 完成的含义
 
-当前验收检查固定提交、pip check 和配置／任务文件保持不变；Phase 16E 尚待补齐 CLI、SDK 协议、模式、历史兼容与分级报告。声明必须 full 验收的目标当前阻止自动升级。
+默认 quick 在独占窗口内检查：
 
-`installation_complete=true` 只表示本地安装完成，`client_reload_verified=false`。用原来的绝对配置／状态路径和审阅后的工具模式重连，调用 server_version 核对启动 SHA、settings_get／job_list 核对模式、配置和历史。监控仍需明确授权恢复；不自动启用协调器或清理策略。远程连通性与实际计算另行验收，成功安装不证明应用计算正确。
+- 固定提交与干净工作区、pip check、验收前后真实配置／状态文件保持不变。
+- 独立 checkout 和环境副本上的受保护 CLI 帮助／版本、新进程完整 SHA。
+- 备份配置加载、应用版本／依赖内容／集群绑定，仅读取与哈希 handler，不执行它。
+- 官方 SDK auto／legacy 握手、选定工具模式、动态 handler 工具发现与历史读取。
+- 历史先用 SQLite 一致性副本核验，再允许在副本初始化；逐表比对原有列的完整行内容，允许新增表／列，原有行被改写或删除则失败。初始化不会写真实历史。
+- 有活跃应用时核验原有 isolated 运行能力；没有应用可说明原因后跳过。已有 trusted 设置保留并如实报告；目标明确要求隔离时不能跳过或降级。
 
-测试：`PYTHONPATH=src:tests .venv/bin/python -m unittest test_upgrade_executor -v`。测试使用临时 Git／虚拟环境和本地命令替身，不联网安装依赖或操作真实集群。
+full 额外在独立副本上运行目标的整个 unittest tests/，记录测试总数、失败／错误／跳过数量和跳过项。目标缺少测试、没有执行任何测试或回归失败均不能通过。full 会执行仓库测试代码；不会因选择 quick 自动扩大到 full。
+
+report.json 位于 verification-N/ 下，逐项列出 passed／failed／skipped、是否必需、耗时及私有日志路径。副本会额外占用环境和状态大小的磁盘空间，预检容量不足即停止；副本和失败记录保留，不自动清理。独立副本用于避免验收初始化改写任务数据，不替代 handler 的系统隔离边界。
+
+执行器的 installation_complete=true 表示本地安装和所选验收已完成，client_reload_verified 仍为 false。用原来的绝对配置／状态路径和审阅后的工具模式重连，调用 `upgrade_report(transaction_dir="/ABS/BACKUPS/upgrade-001")`，当前连接的启动 SHA、环境、配置／状态路径和模式全部匹配才确认重载；逐个核对其他客户端。CLI `hpc-mcp upgrade-report /ABS/BACKUPS/upgrade-001` 只读取本地报告，不确认 MCP 重载。
+
+监控仍需明确授权恢复；不自动启用协调器或清理策略。报告将 cluster_read_only 与 real_computation 分别标为 skipped 并说明原因。需要时另行调用 cluster_check 做只读联网核验；真实计算先授权，不能把 quick／full 通过等同于高斯或 VASP 计算正确。
+
+测试：`PYTHONPATH=src:tests .venv/bin/python -m unittest test_upgrade_executor test_upgrade_acceptance -v`。测试使用临时 Git／虚拟环境和本地命令替身，不联网安装依赖或操作真实集群。

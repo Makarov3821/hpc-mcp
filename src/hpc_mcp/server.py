@@ -21,7 +21,7 @@ DRAIN_READ_TOOLS = frozenset({
     'server_version', 'installation_status', 'settings_get', 'cluster_list', 'cluster_info',
     'cluster_check', 'job_get', 'job_list', 'job_logs', 'job_sync_operation', 'batch_status',
     'monitor_status', 'monitor_notifications', 'monitor_stop', 'application_get',
-    'application_list', 'update_check', 'update_plan',
+    'application_list', 'update_check', 'update_plan', 'upgrade_report',
 })
 
 
@@ -56,6 +56,8 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         "and the standalone hpc_mcp.upgrade executor when execution_plan.available; "
         "Read its compatibility summary before upgrading; never silently select advanced or rewrite "
         "client configuration. server_version distinguishes startup identity from disk state. "
+        "After reconnecting, use upgrade_report(transaction_dir) to read acceptance evidence "
+        "and verify this connection's reload; it does not attest other clients or real computation. "
         "installation_status reports cooperating local users and maintenance blockers. "
         "Pending maintenance rejects new work; close related client connections after draining "
         "background operations. Maintenance never cancels remote scheduler jobs. "
@@ -844,6 +846,17 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         from .installation_guard import InstallationControl
         return InstallationControl().status()
 
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+                                     idempotentHint=True, openWorldHint=False))
+    def upgrade_report(transaction_dir: str) -> dict[str, Any]:
+        """Read local acceptance evidence and verify reload of this connection only.
+
+        Check source/environment/config/state paths, startup SHA and selected tool mode.
+        Does not modify the journal, restart clients or validate a real cluster computation.
+        """
+        from .upgrade_report import report
+        return report(transaction_dir, runtime, jobs.history.root, jobs.config_path)
+
     @tool()
     def update_check(force: bool = False, max_age_seconds: int = 86400,
                      timeout: int = 10) -> dict[str, Any]:
@@ -861,7 +874,8 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
     def update_plan(force: bool = False, max_age_seconds: int = 86400,
                     timeout: int = 10,
                     selected_tool_profile: Literal['batch', 'advanced'] | None = None,
-                    save_plan: bool = False) -> dict[str, Any]:
+                    save_plan: bool = False,
+                    verification: Literal['quick', 'full'] = 'quick') -> dict[str, Any]:
         """Preview a pinned upgrade; optionally save a private standalone execution plan.
 
         Prefer execution_plan.available and save_plan=true, then run hpc_mcp.upgrade
@@ -872,9 +886,12 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         config/state paths afterwards.
         Compatibility is read from the pinned target, not inferred from this server's
         defaults. selected_tool_profile only previews a choice; client config is unchanged.
+        verification=quick is the default. Explicit full runs the target regression suite
+        on disposable copies; required target checks cannot be silently skipped.
         """
         return updates.plan(force, max_age_seconds, timeout,
-                            selected_tool_profile=selected_tool_profile, save_plan=save_plan)
+                            selected_tool_profile=selected_tool_profile, save_plan=save_plan,
+                            verification=verification)
 
     @tool()
     def handler_runner_status(probe: bool = True) -> dict[str, Any]:
@@ -917,7 +934,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
                     "new_work_during_drain": False, "existing_sync_workers_finish": True,
                     "remote_jobs_cancelled": False, "automatic_stale_gate_expiry": False,
                     "executor_implemented": True, "executor_module": "hpc_mcp.upgrade",
-                    "durable_recovery_protocol": 1, "automatic_task_state_restore": False},
+                    "durable_recovery_protocol": 2, "automatic_task_state_restore": False},
                 'approval': jobs.history.approvals.describe(),
                 'history': {'telemetry_events_per_run': 1000, 'event_page_default': 100,
                             'archive_max_events': 1000, 'archive_max_bytes': 16 * 1024 ** 2},
@@ -1014,13 +1031,15 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
                                              "retry_after_seconds", "max_response_bytes"],
                             "version_tool": "server_version",
                             "plan_options": {"selected_tool_profile": None, "save_plan": False,
+                                             "verification": "quick", "verification_modes": ['quick', 'full'],
                                              "tool_profiles": ['batch', 'advanced'],
                                              "changes_client_configuration": False},
                             "executor": {"module": "hpc_mcp.upgrade",
                                 "plan_path_field": "execution_plan_path",
-                                "durable_recovery_protocol": 1,
-                                "verification": "code, dependencies and data preservation",
-                                "full_verification_available": False,
+                                "report_tool": "upgrade_report",
+                                "durable_recovery_protocol": 2,
+                                "verification": "CLI, SDK, mode, bindings, history and applicable isolation",
+                                "full_verification_available": True,
                                 "client_reload_verified": False},
                             "target_metadata": {"path": METADATA_PATH,
                                 "schema_version": 1, "max_file_bytes": MAX_METADATA_BYTES,

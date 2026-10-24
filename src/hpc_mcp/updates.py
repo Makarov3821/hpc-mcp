@@ -293,9 +293,12 @@ class UpdateService:
 
     def plan(self, force: bool = False, max_age_seconds: int = DEFAULT_MAX_AGE,
              timeout: int = 10, configured_tool_profile: str | None = None,
-             selected_tool_profile: str | None = None, save_plan: bool = False) -> dict:
+             selected_tool_profile: str | None = None, save_plan: bool = False,
+             verification: str = 'quick') -> dict:
         if type(save_plan) is not bool:
             raise ValueError('save_plan must be boolean')
+        if verification not in ('quick', 'full'):
+            raise ValueError('verification must be quick or full')
         if configured_tool_profile not in (None, "default", "batch", "advanced"):
             raise ValueError("configured_tool_profile must be default, batch or advanced")
         if selected_tool_profile not in (None, "batch", "advanced"):
@@ -396,7 +399,8 @@ class UpdateService:
         admin += ['--state-dir', str(self.root)]
         from .upgrade_plans import execution_plan
         drainable = {'active_coordinator', 'active_sync'}
-        executable = (execution_plan(local, target, migration, self.root, self.config_path, guard)
+        executable = (execution_plan(local, target, migration, self.root, self.config_path, guard,
+                                     verification=verification)
                       if check.get('update_available') and all(
                           item['error_code'] in drainable for item in blocker_details) else {
                           'available': False, 'error': 'plan_not_executable',

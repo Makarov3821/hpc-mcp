@@ -5,17 +5,20 @@ import shutil
 import sys
 
 from .installation_guard import InstallationControl
-from .upgrade_support import UpgradeError, config_snapshot, digest, fingerprint, preflight
+from .upgrade_support import RECOVERY_PROTOCOL, UpgradeError, config_snapshot, digest, fingerprint, preflight
 
 
-def execution_plan(local, target, migration, state, config, guard):
+def execution_plan(local, target, migration, state, config, guard, verification='quick'):
     try:
         if not guard.get('enforced') or guard.get('draining'):
             raise UpgradeError('guard_required', 'Generate executable plans through a protected entrypoint.')
         metadata = target.get('metadata', {})
-        if metadata.get('full_verification_required'):
-            raise UpgradeError('full_verification_unavailable', 'Full target verification requires the future Phase 16E flow.')
-        if metadata.get('installation_control_protocol') != 1 or metadata.get('upgrade_recovery_protocol') != 1:
+        full = (metadata.get('full_verification_required') or
+                'full' in metadata.get('required_upgrade_checks', []))
+        if full and verification != 'full':
+            raise UpgradeError('full_verification_required', 'Target requires an explicitly selected full verification plan.')
+        if metadata.get('installation_control_protocol') != 1 \
+                or metadata.get('upgrade_recovery_protocol') != RECOVERY_PROTOCOL:
             raise UpgradeError('target_protocol_unknown', 'Target lacks compatible usage and durable recovery protocols.')
         if local['checkout'] != guard.get('installation'):
             raise UpgradeError('guard_scope_changed', 'Observed source and protected installation differ.')
@@ -32,7 +35,7 @@ def execution_plan(local, target, migration, state, config, guard):
                 'states': states, 'configs': config_snapshot(configs),
                 'tool_profile': migration['target_effective_tool_profile'],
                 'minimum_python': metadata['minimum_python'],
-                'full_verification_required': metadata['full_verification_required']}
+                'full_verification_required': bool(full), 'verification': verification}
         preflight(plan)
         return {'available': True, 'plan': plan, 'review_token': digest(plan),
                 'requires_confirmation': True,

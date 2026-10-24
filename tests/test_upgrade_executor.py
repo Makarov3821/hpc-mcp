@@ -41,7 +41,8 @@ class UpgradeExecutorTests(unittest.TestCase):
             db.execute('CREATE TABLE runs (id TEXT, data TEXT)')
             db.execute('INSERT INTO runs VALUES (?,?)', ('original', 'preserve history'))
             db.commit()
-        (self.code / '.gitignore').write_text('.venv/\n.hpc-mcp-upgrade.json\n.hpc-mcp-environment-*/\n')
+        (self.code / '.gitignore').write_text('.venv/\n__pycache__/\n*.pyc\n*.egg-info/\n'
+                                            '.hpc-mcp-upgrade.json\n.hpc-mcp-environment-*/\n')
         (self.code / 'requirements-mcp.lock').write_text('# fixture dependencies\n')
         package = self.code / 'src/hpc_mcp'; package.mkdir(parents=True)
         metadata = (ROOT / 'src/hpc_mcp/upgrade_metadata.json').read_bytes()
@@ -106,8 +107,16 @@ class UpgradeExecutorTests(unittest.TestCase):
 
     def run_upgrade(self, directory, action='apply'):
         with patch('hpc_mcp.upgrade_support.command', side_effect=self.fake), \
-                patch('hpc_mcp.upgrade_execute.command', side_effect=self.fake):
+                patch('hpc_mcp.upgrade_execute.command', side_effect=self.fake), \
+                patch('hpc_mcp.upgrade_execute.acceptance_verify', side_effect=self.basic_acceptance):
             return Runner(directory).execute(action, timeout=0, reserve=0)
+
+    def basic_acceptance(self, runner, evidence, expected):
+        # These tests isolate transaction/recovery mechanics; real acceptance is tested separately.
+        from hpc_mcp.upgrade_backup import preservation
+        self.assertEqual(self.git('rev-parse', 'HEAD'), expected)
+        self.fake([self.plan['python']['path'], '-I', '-m', 'pip', 'check'])
+        preservation(self.plan, evidence)
 
     def test_apply_pins_target_backs_up_all_data_and_waits_for_client_reload(self):
         before = manifest(self.state)
@@ -262,11 +271,26 @@ class UpgradeExecutorTests(unittest.TestCase):
         self.envelope['review_token'] = digest(self.plan); atomic(self.planfile, self.envelope)
         directory = self.transaction()
         result = self.run_upgrade(directory)
-        self.assertEqual(result['error'], 'full_verification_unavailable')
+        self.assertEqual(result['error'], 'full_verification_required')
         self.assertIsNone(self.control.status()['gate'])
 
     def cli_fixture(self):
         """Install local test command providers; executor has no test bypass flags."""
+        import sysconfig
+        from hpc_mcp.history import History, now
+        self.git('checkout', '--detach', self.plan['target_commit'])
+        shutil.copytree(ROOT / 'src', self.code / 'src', dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns('__pycache__', '*.egg-info'))
+        shutil.copy2(ROOT / 'pyproject.toml', self.code / 'pyproject.toml')
+        self.git('add', '.'); self.commit('Complete local acceptance target')
+        self.plan['target_commit'] = self.git('rev-parse', 'HEAD')
+        self.git('checkout', 'main')
+        with closing(sqlite3.connect(self.state / 'history.sqlite3')) as db:
+            db.execute('DROP TABLE runs'); db.commit()
+        History(self.state).add({'run_id': 'r_' + 'a' * 32, 'created_at': now(),
+                                'phase': 'prepared', 'state': 'unknown'})
+        self.config.write_text('[clusters.lab]\nssh_host="unused"\nscheduler="lsf"\nwork_root="/unused"\n')
+        self.plan['configs'] = support.config_snapshot([str(self.config)])
         binary = self.root / 'git-local'
         actual_git = shutil.which('git')
         binary.write_text('#!' + sys.executable + '\nimport os,sys\na=sys.argv[1:]\n'
@@ -276,6 +300,7 @@ class UpgradeExecutorTests(unittest.TestCase):
         self.plan['git'] = fingerprint(binary)
         library = self.env / 'lib' / f'python{sys.version_info.major}.{sys.version_info.minor}'
         pip = library / 'site-packages/pip'; pip.mkdir(parents=True)
+        (library / 'site-packages/dependencies.pth').write_text(sysconfig.get_path('purelib') + '\n')
         (pip / '__init__.py').write_text('')
         (pip / '__main__.py').write_text("import os,sys,time\nfrom pathlib import Path\n"
             "if sys.argv[1]=='install':\n"

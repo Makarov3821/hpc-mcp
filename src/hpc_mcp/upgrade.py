@@ -13,7 +13,8 @@ from .upgrade_support import (
 )
 
 MODULES = ('installation_guard.py', 'upgrade_support.py', 'upgrade_backup.py',
-           'upgrade_execute.py', 'upgrade_metadata.py', 'upgrade_command.py')
+           'upgrade_execute.py', 'upgrade_metadata.py', 'upgrade_command.py',
+           'upgrade_acceptance.py', 'upgrade_probe.py')
 
 
 def inspect_plan(path, backup_dir=None):
@@ -104,7 +105,9 @@ def main():
                           'client_reload_required': True, 'installation_modified': False,
                           'estimated_backup_bytes': needed, 'free_bytes': free,
                           'space_sufficient': free >= needed + 64 * 1024 * 1024,
-                          'automatic_execution_available': not plan['full_verification_required']}
+                          'verification': plan.get('verification', 'quick'),
+                          'automatic_execution_available': not plan['full_verification_required']
+                              or plan.get('verification') == 'full'}
                 print(json.dumps(result, ensure_ascii=False, indent=2))
                 return 0
             directory = prepare(args.plan, args.review_token, args.confirmation_note, args.backup_dir)

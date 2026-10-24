@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "installation_control_protocol": 1,
-  "upgrade_recovery_protocol": 1,
+  "upgrade_recovery_protocol": 2,
   "package_version": "0.1.0",
   "default_tool_profile": "batch",
   "supported_tool_profiles": [
@@ -59,11 +59,12 @@
   ],
   "manual_migration_required": false,
   "full_verification_required": false,
+  "required_upgrade_checks": ["history", "sdk", "dependencies"],
   "migration_notes": [
     "Daily calculations use batch_plan, batch_start and batch_status for one or multiple inputs.",
     "The batch catalog hides manual prepare, submit, sync and advanced workflow entrypoints; use an explicitly selected advanced profile for compatibility.",
     "Application-specific prepare tools are discovered only in the advanced profile after restarting; registered handlers remain usable through batch_plan.",
     "Tool-profile changes do not migrate, recreate or resubmit existing tasks.",
-    "Protected Linux entrypoints register installation use before loading business modules. All clients and maintenance commands must share the same control directory; inspect and stop legacy clients before the first guarded upgrade. No automatic upgrade executor is provided yet."
+    "Protected Linux entrypoints register installation use before loading business modules. All clients and maintenance commands must share the same control directory; inspect and stop legacy clients before the first guarded upgrade. The standalone executor supports pinned upgrades with backups, quick/full acceptance and explicit recovery; reconnect clients to confirm their startup identity."
   ]
 }
