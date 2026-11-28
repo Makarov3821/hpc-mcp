@@ -11,7 +11,7 @@ from .applications import ApplicationService
 from .history import now
 from .jobs import file_manifest
 from .lifecycle import LifecycleService
-from .monitor import MonitorService, settings_from, state_lock
+from .monitor import CoordinatorBusy, MonitorService, settings_from, state_lock
 from .onboarding_store import digest
 from .submission import build, receipt
 from .workflow import WorkflowLimits, WorkflowService
@@ -123,19 +123,21 @@ class BatchService:
         return value
 
     def plan(self, request_key, name, cluster, project_root, tasks, automation=None,
-             limits=None, start_monitor=True, monitor_settings=None, compact=True):
+             limits=None, start_monitor=None, monitor_settings=None, compact=True):
         if not isinstance(request_key, str) or not request_key.strip() or len(request_key) > 200:
             raise ValueError('request_key must contain 1..200 characters')
-        if type(start_monitor) is not bool or type(compact) is not bool:
+        if (start_monitor is not None and type(start_monitor) is not bool) or type(compact) is not bool:
             raise ValueError('start_monitor/compact must be boolean')
         request = self.normalize(name, cluster, project_root, tasks, automation, limits)
-        request.update(start_monitor=start_monitor, monitor_settings=monitor_settings)
+        request.update(start_monitor=bool(start_monitor), monitor_settings=monitor_settings)
         # An omitted coordinator configuration is pinned at first creation, not reselected on retry.
         with state_lock(self.history, 'batch-request-' + digest(request_key) + '.lock'):
             with self.history.connect() as db:
                 row = db.execute('SELECT data FROM batches WHERE request_key=?', (request_key,)).fetchone()
             if row:
                 value = json.loads(row[0])
+                if start_monitor is None:
+                    request['start_monitor'] = value['request']['start_monitor']
                 if value['request'] != request:
                     raise BatchError('batch_request_conflict', 'This request_key has different inputs or policies.')
             else:
@@ -145,6 +147,7 @@ class BatchService:
                 policy = settings_from(monitor_settings if monitor_settings is not None else
                     self.monitor.runtime().get('settings'))
                 value = {'batch_id': 'b_' + uuid.uuid4().hex, 'request_key': request_key,
+                    'dispatch_mode': 'background_until_idle' if start_monitor else 'foreground',
                     'request': request, 'request_token': digest(request), 'created_at': now(),
                     'stage': 'planning', 'workflow_id': 'w_' + uuid.uuid4().hex,
                     'cluster_settings': asdict(self.jobs.clusters[cluster]),
@@ -277,6 +280,8 @@ class BatchService:
         frozen = {'workflow_plan': workflow['plan'], 'request': value['request'],
             'coordinator': {'start': value['request']['start_monitor'],
                 'settings': value['monitor_settings']}}
+        if 'dispatch_mode' in value:
+            frozen['coordinator']['dispatch_mode'] = value['dispatch_mode']
         if len(encoded(frozen)) > MAX_PLAN_BYTES:
             raise ValueError('batch plan exceeds 4 MiB')
         self.save(value, frozen_plan=frozen, review_token=digest(frozen),
@@ -308,7 +313,7 @@ class BatchService:
         result = {'ok': bool(value.get('frozen_plan')), 'batch_id': value['batch_id'],
             'stage': value['stage'], 'review_token': value['review_token'], 'tasks': tasks,
             'policies': policies,
-            'approval': self.history.approvals.describe(),
+            'approval': self.history.approvals.describe(), 'dispatch_mode': value.get('dispatch_mode', 'legacy'),
             'last_error': value.get('last_error'), 'coordinator': {'start': value['request']['start_monitor'],
                 'settings': value['monitor_settings']}, 'limits': value['request']['limits'],
             'notes': ['No upload or submission during planning. All tasks must prepare successfully.',
@@ -333,10 +338,11 @@ class BatchService:
         with self.lock(batch_id):
             value = self.get(batch_id)
             workflow = self.checked(value, review_token)
+            mode = value['frozen_plan']['coordinator'].get('dispatch_mode', 'legacy')
             if value['stage'] == 'running':
                 for item in value['tasks'].values():
                     receipt(self.jobs, self.history.get(item['run_id']))
-                return self.status(batch_id)
+                return self.status(batch_id, limit=MAX_TASKS, include_completed=True)
             from .approvals import require
             proof = require(self.history, 'batch_start', batch_id, review_token)
             if value['stage'] not in ('awaiting_confirmation', 'starting'):
@@ -351,16 +357,57 @@ class BatchService:
                 if paused:
                     self.workflows.retry(value['workflow_id'], paused)
                 for item in value['tasks'].values():
-                    self.lifecycles.start(item['run_id'])
-                if value['request']['start_monitor']:
-                    self.monitor.start(value['monitor_settings'])
-                self.workflows._control(value['workflow_id'], enabled=True)
+                    self.lifecycles.start(item['run_id'], background=mode != 'foreground')
+                if value['frozen_plan']['coordinator']['start']:
+                    self.monitor.start(value['frozen_plan']['coordinator']['settings'],
+                        until_idle=mode == 'background_until_idle')
+                self.workflows._control(value['workflow_id'], enabled=True, background=mode != 'foreground')
                 self.save(value, stage='running', confirmed_at=now())
             except (ValueError, OSError) as error:
                 self.workflows.pause(value['workflow_id'])
                 self.save(value, stage='starting', last_error=str(error)[:4000])
                 raise
-        return self.status(batch_id)
+            if mode == 'foreground':
+                return self._advance_locked(value)
+        return self.status(batch_id, limit=MAX_TASKS, include_completed=True)
+
+    def advance(self, batch_id):
+        with self.lock(batch_id):
+            value = self.get(batch_id)
+            if value['stage'] != 'running':
+                raise BatchError('batch_not_running', 'Start or resume this batch before advancing it.')
+            self.checked(value, value['review_token'])
+            return self._advance_locked(value)
+
+    def _advance_locked(self, value):
+        try:
+            result = self.workflows.tick(value['workflow_id'])
+        except CoordinatorBusy:
+            summary = self.status(value['batch_id'], limit=MAX_TASKS, include_completed=True)
+            summary['advance'] = {'deferred': True, 'reason': 'dispatch_busy', 'confirmed': []}
+            return summary
+        summary = self.status(value['batch_id'], limit=MAX_TASKS, include_completed=True)
+        summary['advance'] = {'deferred': result.get('deferred', False),
+            'next_tick_at': result['workflow']['next_tick_at'], 'confirmed': result.get('confirmed', [])}
+        if not result['ok']:
+            summary.update(ok=False, error=result['error'])
+        return summary
+
+    def refresh(self, batch_id):
+        from .monitor_queries import query_runs
+        value = self.get(batch_id)
+        self.jobs.refresh_clusters()
+        runs = [self.history.get(item['run_id']) for item in value['tasks'].values()
+                if item['stage'] == 'prepared']
+        confirmed = [run for run in runs if run.get('job_id')]
+        observations, commands = query_runs(self.jobs, confirmed, settings_from(value['monitor_settings']))
+        result = self.status(batch_id, limit=MAX_TASKS, include_completed=True)
+        for row in result['tasks']:
+            observed = observations.get(row['run_id'])
+            row['fresh'] = bool(observed and observed.get('ok'))
+            row['query_error'] = observed.get('error') if observed else None
+        result.update(status_source='scheduler_refresh', query_time=now(), status_commands=commands)
+        return result
 
     def review(self, batch_id, compact=True):
         with self.lock(batch_id):
@@ -412,11 +459,13 @@ class BatchService:
                 ('prepared', 'uploading', 'upload_failed')]
             if retry:
                 self.workflows.retry(value['workflow_id'], retry)
+            mode = value['frozen_plan']['coordinator'].get('dispatch_mode', 'legacy')
             for tid in task_ids:
-                self.lifecycles.start(value['tasks'][tid]['run_id'], resume=True)
-            if value['request']['start_monitor']:
-                self.monitor.start(value['monitor_settings'])
-            self.workflows._control(value['workflow_id'], enabled=True)
+                self.lifecycles.start(value['tasks'][tid]['run_id'], resume=True, background=mode != 'foreground')
+            if value['frozen_plan']['coordinator']['start']:
+                self.monitor.start(value['frozen_plan']['coordinator']['settings'],
+                    until_idle=mode == 'background_until_idle')
+            self.workflows._control(value['workflow_id'], enabled=True, background=mode != 'foreground')
             self.save(value, stage='running', last_error=None)
         return self.status(batch_id)
 
@@ -426,7 +475,9 @@ class BatchService:
             raise ValueError('limit 1..500, offset >=0 and include_completed boolean')
         value = self.get(batch_id)
         workflow = self.workflows.get(value['workflow_id'])['workflow'] if value.get('frozen_plan') else None
+        mode = (value.get('frozen_plan') or {}).get('coordinator', {}).get('dispatch_mode', 'legacy')
         counts, rows = {}, []
+        confirmed = 0
         for tid, item in value['tasks'].items():
             with self.history.connect() as db:
                 exists = db.execute('SELECT 1 FROM runs WHERE run_id=?', (item['run_id'],)).fetchone()
@@ -434,15 +485,33 @@ class BatchService:
                 state = self.lifecycles.get(item['run_id'])
                 stage = state['lifecycle']['stage']
                 wf_task = workflow['tasks'][item['run_id']] if workflow else {}
+                phase = state['scheduler']['phase']
+                job_id = state['scheduler']['job_id']
+                confirmed += int(bool(job_id))
+                action = state['pending_action']
+                if mode == 'foreground' and value['stage'] == 'running' and stage in ('ready', 'awaiting_workflow'):
+                    if job_id:
+                        if state['sync']['sync_state'] == 'complete':
+                            stage, action = 'results_downloaded', 'inspect_application_result'
+                        else:
+                            stage, action = 'submitted', 'job_status_or_job_sync_preview'
+                    else:
+                        action = 'batch_advance'
+                if phase in ('submitting', 'submission_unknown'):
+                    action = 'job_recover'
                 if wf_task.get('stage') in ('needs_attention', 'blocked'):
                     stage = wf_task['stage']
+                    if action != 'job_recover':
+                        action = 'inspect_failed_task_then_batch_resume'
                 row = {'task_id': tid, 'run_id': item['run_id'], 'stage': stage,
-                    'scheduler_state': state['scheduler']['state'], 'job_id': state['scheduler']['job_id'],
+                    'scheduler_state': state['scheduler']['state'], 'job_id': job_id,
+                    'scheduler_observation': state['scheduler'],
                     'application_status': state['application_result']['status'],
                     'sync_state': state['sync']['sync_state'], 'output_dir': state['sync']['output_dir'],
                     'failed_step': state['lifecycle'].get('failed_step'),
                     'error': wf_task.get('last_error') or state['lifecycle'].get('last_error'),
-                    'pending_action': state['pending_action']}
+                    'pending_action': action, 'submission_phase': phase,
+                    'waiting_reason': wf_task.get('waiting_reason') if not job_id else None}
                 if state.get('finalization') is not None:
                     row['finalization'] = {k: state['finalization'].get(k) for k in (
                         'strategy', 'normal_ready', 'submission_released', 'cleanup_ready',
@@ -470,7 +539,12 @@ class BatchService:
             'paused': 'batch_resume',
             'needs_attention': 'inspect_failed_tasks_then_batch_resume',
         }.get(overall, 'wait_or_read_batch_status')
+        if counts.get('results_downloaded') == len(value['tasks']):
+            overall, action = 'results_downloaded', 'inspect_application_result'
+        if mode == 'foreground' and overall == 'running':
+            action = 'batch_advance' if confirmed < len(value['tasks']) else 'job_status_or_job_sync_preview'
         return {'ok': True, 'batch_id': batch_id, 'stage': overall,
+            'dispatch_mode': mode, 'confirmed_submissions': confirmed, 'status_source': 'local',
             'control_stage': value['stage'],
             'workflow_id': value['workflow_id'], 'review_token': value['review_token'],
             'task_count': len(value['tasks']), 'counts': counts, 'detail_count': len(rows),

@@ -126,9 +126,8 @@ class ExternalApprovalTests(unittest.TestCase):
         with self.assertRaises(ApprovalError):
             batches.start(planned['batch_id'], planned['review_token'], 'invented')
         proof = self.endorse('batch_start', planned['batch_id'], planned['review_token'])
-        batches.start(planned['batch_id'], planned['review_token'], 'signed batch')
-        workflow = batches.get(planned['batch_id'])['workflow_id']
-        self.assertEqual(batches.workflows.tick(workflow)['submitted'], 1)
+        result = batches.start(planned['batch_id'], planned['review_token'], 'signed batch')
+        self.assertEqual(result['confirmed_submissions'], 1)
         rid = planned['tasks'][0]['run_id']
         self.assertEqual(self.jobs.history.get(rid)['submission_authorization']['external_approval'], proof)
 

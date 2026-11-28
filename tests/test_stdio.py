@@ -16,6 +16,14 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[1]
 
+def local_scheduler_environment(fixture):
+    ssh = fixture.bin / 'ssh'
+    ssh.write_text('#!/usr/bin/env python3\nimport os,sys\n'
+        "os.execvp('bash',['bash','-c',' '.join(sys.argv[sys.argv.index('alias')+1:])])\n")
+    ssh.chmod(0o755)
+    return dict(os.environ, PYTHONPATH=str(ROOT / 'src'), PATH=str(fixture.bin) + ':' + os.environ['PATH'])
+
+
 @unittest.skipIf(Client is None, 'install mcp extra for real stdio integration')
 class StdioIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_version_identity_disk_change_and_profile_reconnect_in_both_modes(self):
@@ -92,6 +100,10 @@ class StdioIntegrationTests(unittest.IsolatedAsyncioTestCase):
         for mode in ('auto', 'legacy'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
+                import test_jobs
+                fixture = test_jobs.JobLifecycleTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
                 project = root / 'project'
                 tasks = []
                 for name in ('B', 'D'):
@@ -103,19 +115,19 @@ class StdioIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 params = StdioServerParameters(command=sys.executable,
                     args=['-m', 'hpc_mcp', '--config', str(root / 'clusters.toml'),
                           '--state-dir', str(root / 'state'), 'serve'],
-                    env=dict(os.environ, PYTHONPATH=str(ROOT / 'src')), cwd=str(root))
+                    env=local_scheduler_environment(fixture), cwd=str(root))
                 async def call(client, name, args):
                     response = await client.call_tool(name, args)
                     self.assertFalse(response.is_error, response.content)
                     return response.structured_content
                 async with Client(params, mode=mode) as client:
                     tools = {t.name: t for t in (await client.list_tools()).tools}
-                    for name in ('plan', 'start', 'status', 'pause', 'resume', 'review'):
+                    for name in ('plan', 'start', 'advance', 'refresh', 'status', 'pause', 'resume', 'review'):
                         self.assertIn('batch_' + name, tools)
                     from hpc_mcp.tool_catalog import ADVANCED_TOOLS
                     self.assertTrue(ADVANCED_TOOLS.isdisjoint(tools))
                     for name in ('setup_flow_create', 'application_get', 'cluster_probe',
-                                 'job_get', 'job_cancel', 'job_logs', 'monitor_stop',
+                                 'job_get', 'job_cancel', 'job_logs', 'job_status', 'job_sync_preview', 'job_sync_start', 'monitor_stop',
                                  'local_cache_cleanup', 'cluster_work_cleanup', 'retention_hold',
                                  'retention_release', 'retention_status', 'retention_finalize', 'cluster_registry_probe',
                                  'cluster_registry_reconcile'):
@@ -142,10 +154,10 @@ class StdioIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(tools['batch_plan'].annotations.read_only_hint)
                     self.assertTrue(tools['batch_start'].annotations.open_world_hint)
                     await call(client, 'cluster_configure', {'cluster': 'lab', 'settings': {
-                        'ssh_host': 'unused', 'scheduler': 'lsf', 'work_root': '/tmp/batch-example'}})
+                        'ssh_host': 'alias', 'scheduler': 'lsf', 'work_root': str(fixture.remote)}})
                     value = await call(client, 'batch_plan', {'request_key': 'stdio-batch',
                         'name': 'Two tasks', 'cluster': 'lab', 'project_root': str(project),
-                        'tasks': tasks, 'start_monitor': False, 'compact': False})
+                        'tasks': tasks, 'compact': False})
                     self.assertTrue(value['ok'], value)
                     self.assertEqual(len(value['plan']['workflow_plan']['runs']), 2)
                     rejected = await call(client, 'batch_start', {'batch_id': value['batch_id'],
@@ -156,10 +168,26 @@ class StdioIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(started['stage'], 'running')
                 async with Client(params, mode=mode) as client:
                     status = await call(client, 'batch_status', {'batch_id': value['batch_id']})
-                    self.assertEqual(status['counts'], {'ready': 2})
+                    self.assertEqual(status['confirmed_submissions'], 1)
+                    submitted = next(t for t in status['tasks'] if t['job_id'])
+                    args = {'run_id': submitted['run_id']}
+                    preview = await call(client, 'job_sync_preview', args)
+                    self.assertEqual([f['path'] for f in preview['files']], ['result.txt'])
+                    download = await call(client, 'job_sync_start', args)
+                    self.assertTrue(download['ok'], download)
+                    operation_id = download['operation']['operation_id']
                     for task in status['tasks']:
                         run = await call(client, 'job_get', {'run_id': task['run_id']})
-                        self.assertEqual(run['run']['phase'], 'prepared')
+                        self.assertEqual(run['run']['phase'], 'submitted' if task['job_id'] else 'prepared')
+                async with Client(params, mode=mode) as client:
+                    for _ in range(100):
+                        operation = (await call(client, 'job_sync_operation',
+                            {'operation_id': operation_id}))['operation']
+                        if operation['state'] not in ('queued', 'running'):
+                            break
+                        await asyncio.sleep(0.1)
+                    self.assertEqual(operation['state'], 'succeeded', operation)
+                    self.assertEqual((project / submitted['task_id'] / 'result.txt').read_text(), 'result')
                     await call(client, 'batch_pause', {'batch_id': value['batch_id']})
                     paused = await call(client, 'batch_status', {'batch_id': value['batch_id']})
                     self.assertEqual(paused['counts'], {'paused': 2})
@@ -281,7 +309,7 @@ class StdioIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 base_args = ['-m', 'hpc_mcp', '--config', str(config),
                     '--state-dir', str(fixture.jobs.history.root), 'serve']
                 params = StdioServerParameters(command=sys.executable, args=base_args,
-                    env=dict(os.environ, PYTHONPATH=str(ROOT / 'src')), cwd=str(root))
+                    env=local_scheduler_environment(fixture.fixture), cwd=str(root))
                 async def call(client, name, args):
                     response = await client.call_tool(name, args)
                     self.assertFalse(response.is_error, response.content)
@@ -305,7 +333,7 @@ class StdioIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(forbidden.is_error)
                 advanced = StdioServerParameters(command=sys.executable,
                     args=base_args + ['--tool-profile', 'advanced'],
-                    env=dict(os.environ, PYTHONPATH=str(ROOT / 'src')), cwd=str(root))
+                    env=local_scheduler_environment(fixture.fixture), cwd=str(root))
                 async with Client(advanced, mode=mode) as client:
                     tools = {t.name for t in (await client.list_tools()).tools}
                     self.assertIn('gaussian_prepare', tools)
@@ -317,8 +345,8 @@ class StdioIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     denied = await client.call_tool('job_submit', {'run_id': value['tasks'][0]['run_id']})
                     self.assertTrue(denied.is_error)  # Workflow ownership still guards submission.
                 history = History(fixture.jobs.history.root)
-                self.assertEqual(history.get(value['tasks'][0]['run_id'])['phase'], 'prepared')
-                self.assertFalse((root / 'submissions').exists())
+                self.assertEqual(history.get(value['tasks'][0]['run_id'])['phase'], 'submitted')
+                self.assertEqual((root / 'submissions').read_text(), '1')
             finally:
                 fixture.doCleanups()
 

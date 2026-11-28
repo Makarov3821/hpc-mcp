@@ -39,13 +39,13 @@ def operation_update(history, operation_id, **changes):
     return value
 
 
-def start(jobs, run_id, options=None):
+def start(jobs, run_id, options=None, *, approved_defaults=False):
     from .installation_guard import child_lease
     with child_lease('worker', jobs.history.root, jobs.config_path) as lease:
-        return _start(jobs, run_id, options, lease)
+        return _start(jobs, run_id, options, lease, approved_defaults)
 
 
-def _start(jobs, run_id, options, lease):
+def _start(jobs, run_id, options, lease, approved_defaults):
     if options is not None and not isinstance(options, dict):
         raise ValueError("options must be a job_sync argument object")
     options = options or {}
@@ -59,7 +59,9 @@ def _start(jobs, run_id, options, lease):
         if run["phase"] != "submitted":
             raise ValueError("sync requires a confirmed submitted run")
         cluster = jobs._cluster(run)
-        from .submission import sync_guard
+        from .submission import approved_sync_options, sync_guard
+        if approved_defaults:
+            options = approved_sync_options(jobs, run, options)
         authorization_token = sync_guard(jobs, run, options)
         with jobs.history.connect() as db:
             active = db.execute("SELECT id FROM operations WHERE run_id=? AND json_extract(data,'$.state') IN ('queued','running')", (run_id,)).fetchone()

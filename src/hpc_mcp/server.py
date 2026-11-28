@@ -45,9 +45,9 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
 
     server = MCPServer("hpc-mcp", version=runtime.protocol_version(), instructions=(
         ('Tool catalog: batch (default). Single and multiple inputs use the same batch tools. '
-         'Manual preparation/submission/sync and advanced workflow tools are unavailable here. '
-         'Use CLI or explicitly restart serve --tool-profile advanced for those cases; '
-         'never switch automatically or re-prepare existing jobs. '
+         'Manual preparation/submission and advanced workflow tools are unavailable here. '
+         'Report missing capabilities; use advanced only for explicitly requested manual workflows. '
+         'Never switch automatically or re-prepare existing jobs. '
          if tool_profile == 'batch' else
          'Tool catalog: advanced. Manual compatibility tools are available, but daily calculations '
          'still default to the batch route. ') +
@@ -99,7 +99,9 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         "Resume only inspected failed steps; never resubmit a confirmed job. "
         "Default to batch_plan for every new daily calculation, even for a single input (one-item tasks list), "
         "with explicit tasks and an idempotent request_key, "
-        "one user confirmation of its batch token, then batch_start and occasional batch_status. "
+        "one user confirmation of its batch token, then batch_start. Only report submission with a job_id. "
+        "New batches default to foreground: batch_advance continues within limits, job_status checks the scheduler "
+        "and job_sync_preview/start retrieve results on demand. Request background work only when explicitly intended. "
         "Use application_get to discover handler parameters; choose tasks.application instead of "
         "calling application_prepare or an application-specific prepare tool for daily submissions. "
         "Batch tools prepare, authorize and enroll tasks internally; do not loop individual prepare/submit/check "
@@ -327,7 +329,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
                                              idempotentHint=True, openWorldHint=False))
     def batch_plan(request_key: str, name: str, cluster: str, project_root: str,
                    tasks: list[dict[str, Any]], automation: dict | None = None,
-                   limits: dict | None = None, start_monitor: bool = True,
+                   limits: dict | None = None, start_monitor: bool | None = None,
                    monitor_settings: dict | None = None, compact: bool = True) -> dict[str, Any]:
         """Default entrypoint for daily computation, including one input. Plan locally; never submit.
 
@@ -336,7 +338,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         1..500 unique inputs. Full batches require auto_submit/auto_sync=true (defaults); deletion off.
         Reuse request_key ONLY for identical requests/recovery. Unknown apps need a user template.
         Any preparation/output collision blocks the whole batch. compact=false returns all scripts/hashes.
-        start_monitor/settings are frozen here; batch_start uses them after explicit confirmation.
+        New batches default to foreground. Set start_monitor=true for unattended work until idle.
         """
         return batch_call(batches.plan, request_key, name, cluster, project_root, tasks,
             automation, limits, start_monitor, monitor_settings, compact)
@@ -347,10 +349,29 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """Confirm the exact complete batch once, enroll lifecycles and enable its workflow/coordinator.
 
         Requires real user confirmation of inputs, scripts, resources, return and cleanup scope.
-        Does not synchronously wait for jobs. Repeated calls never resubmit or silently rearm failures.
+        Foreground start dispatches once and returns job IDs, without waiting for completion.
+        Repeated starts return saved state; batch_advance continues after limits permit.
         Per-run authorization, isolated handlers and receipt recovery remain enforced internally.
         """
         return batch_call(batches.start, batch_id, review_token, confirmation_note)
+
+    @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+                                             idempotentHint=False, openWorldHint=True))
+    def batch_advance(batch_id: str) -> dict[str, Any]:
+        """Dispatch one bounded cycle of this approved batch; read job_id to confirm submission.
+
+        Successive calls can release more queued tasks. The existing poll interval, concurrency
+        limits and receipt recovery apply. Does not start a coordinator.
+        """
+        return batch_call(batches.advance, batch_id)
+
+    @tool()
+    def batch_refresh(batch_id: str) -> dict[str, Any]:
+        """Refresh scheduler observations for confirmed jobs in this batch, without dispatch or sync.
+
+        fresh applies to this query. Missing records retain their last known state and timestamp.
+        """
+        return batch_call(batches.refresh, batch_id)
 
     @tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                              idempotentHint=True, openWorldHint=False))
@@ -430,10 +451,10 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         """Run one enabled lifecycle step. Monitor/coordinator handles bounded queries and sync."""
         return job_call(lifecycles.tick, run_id)
 
-    def job_call(method, *args):
+    def job_call(method, *args, **kwargs):
         from .submission import SubmissionError
         try:
-            return method(*args)
+            return method(*args, **kwargs)
         except ApprovalError as error:
             return approval_error(error)
         except SubmissionError as exc:
@@ -957,11 +978,11 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
                     "max_steps_per_cycle": "monitor.max_jobs_per_cycle",
                     "validation_log_limit_bytes": 2097152,
                     "cleanup_requires": "scheduler succeeded, application passed, verified outputs and released retention"},
-                "batch": {"entrypoints": ["batch_plan", "batch_start", "batch_status"],
+                "batch": {"entrypoints": ["batch_plan", "batch_start", "batch_advance", "batch_status", "batch_refresh"],
                     "default_submission_route": "batch", "single_task_uses_batch": True,
                     "controls": ["batch_pause", "batch_resume", "batch_review"],
                     "max_tasks": 500, "max_request_bytes": 1048576, "max_plan_bytes": 4194304,
-                    "auto_submit": True, "auto_sync": True, "start_monitor": True,
+                    "auto_submit": True, "auto_sync": True, "start_monitor": False,
                     "cleanup_enabled_by_default": False, "status_detail_limit": 50,
                     "explicit_inputs_only": True, "unknown_application_requires_template": True},
                 "maintenance": {"tools": ["local_cache_cleanup", "cluster_work_cleanup"],
@@ -1091,11 +1112,11 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
                          timeout: int | None = None) -> dict[str, Any]:
         """Preview exact rsync selection, sizes and staging free space without downloading.
 
-        Limits inherit cluster settings; reserve_bytes may be zero. Running files may change.
+        Batch mode inherits the confirmed sync selection and budgets. Running files may change.
         This is a preflight estimate, not a filesystem quota. No remote writes.
         """
-        return jobs.job_sync_preview(run_id, mode, includes, excludes, max_file_bytes,
-                                     max_total_bytes, reserve_bytes, timeout)
+        return job_call(jobs.job_sync_preview, run_id, mode, includes, excludes, max_file_bytes,
+                        max_total_bytes, reserve_bytes, timeout, approved_defaults=tool_profile == "batch")
 
     @tool()
     def job_sync_start(run_id: str, options: dict | None = None) -> dict[str, Any]:
@@ -1104,7 +1125,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         options contains any public job_sync parameter except run_id. Use job_sync_operation
         to query progress/outcome across MCP restarts. Does not submit or monitor jobs.
         """
-        return job_call(jobs.job_sync_start, run_id, options)
+        return job_call(jobs.job_sync_start, run_id, options, approved_defaults=tool_profile == "batch")
 
     @tool()
     def job_sync_operation(operation_id: str) -> dict[str, Any]:

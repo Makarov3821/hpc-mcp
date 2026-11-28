@@ -89,6 +89,9 @@ def _run():
                             summary['status_commands'] += result['status_commands']
                         next_workflow_cycle = time.monotonic() + settings.poll_interval_seconds
                     service.runtime_update(instance_id, last_cycle=summary, last_error=None, heartbeat_at=now())
+                    if runtime.get('until_idle') and service.retire_if_idle(instance_id):
+                        logger.info('Coordinator %s finished its background work', instance_id)
+                        return
                 except Exception as error:
                     logger.exception('Coordinator cycle failed')
                     service.runtime_update(instance_id, last_error=str(error)[:4000], heartbeat_at=now())

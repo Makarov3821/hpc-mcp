@@ -151,6 +151,7 @@ def advance(service, value, limits, budget_override):
         current[task['run_id']]['phase'] in ('submitted', 'submitting', 'submission_unknown', 'uploading')
         and task['run_id'] not in fresh_terminal)
     submitted = 0
+    confirmed = []
     needed = {}
     for task_id, edges in value['plan']['dependencies'].items():
         for edge in edges:
@@ -173,6 +174,8 @@ def advance(service, value, limits, budget_override):
             continue
         if run['phase'] in ('submitting', 'submission_unknown'):
             recovered = jobs.job_recover(run_id)
+            if recovered['run'].get('job_id'):
+                confirmed.append({'run_id': run_id, 'job_id': recovered['run']['job_id'], 'recovered': True})
             task.update(stage='submitted' if recovered['run']['phase'] == 'submitted' else 'needs_attention',
                         last_error=None if recovered.get('ok') else recovered.get('error'))
             continue
@@ -220,9 +223,16 @@ def advance(service, value, limits, budget_override):
                     handoffs.append((parent_id, mapping['target'], item[1]))
             if not ready:
                 continue
-            task.update(stage='ready', last_error=None)
+            task.update(stage='ready', last_error=None, waiting_reason=None)
             reserved_slot = int(run['phase'] == 'uploading' and task.get('reservation') is not None)
-            if in_flight - reserved_slot >= limits.max_in_flight or submitted >= limits.max_submissions_per_tick or len(value['submission_times']) >= limits.submissions_per_minute:
+            if in_flight - reserved_slot >= limits.max_in_flight:
+                task['waiting_reason'] = 'max_in_flight'
+                continue
+            if submitted >= limits.max_submissions_per_tick:
+                task['waiting_reason'] = 'max_submissions_per_tick'
+                continue
+            if len(value['submission_times']) >= limits.submissions_per_minute:
+                task['waiting_reason'] = 'submissions_per_minute'
                 continue
             if task['attempts'] >= limits.max_submit_attempts:
                 task.update(stage='needs_attention', last_error='submission attempts exhausted')
@@ -244,6 +254,8 @@ def advance(service, value, limits, budget_override):
             result = jobs.job_submit(task['run_id'], _workflow_token=task['reservation'])
             submitted += 1
             run = result['run']
+            if run.get('job_id'):
+                confirmed.append({'run_id': run['run_id'], 'job_id': run['job_id'], 'recovered': False})
             if run['phase'] in ('submitted', 'submitting', 'submission_unknown', 'uploading'):
                 in_flight += 1 - reserved_slot
             task.update(stage='submitted' if run['phase'] == 'submitted' else 'needs_attention',
@@ -259,4 +271,5 @@ def advance(service, value, limits, budget_override):
         service._save(value)
         service._control(value['workflow_id'], enabled=False)
         value['enabled'] = False
-    return {'ok': True, 'workflow': value, 'submitted': submitted, 'in_flight': in_flight, 'status_commands': used}
+    return {'ok': True, 'workflow': value, 'submitted': submitted, 'in_flight': in_flight,
+            'confirmed': confirmed, 'status_commands': used}

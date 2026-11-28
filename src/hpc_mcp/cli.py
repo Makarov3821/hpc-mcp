@@ -328,12 +328,14 @@ def _main():
     batch_plan.add_argument('--tasks-file', required=True)
     batch_plan.add_argument('--automation-file')
     batch_plan.add_argument('--limits', default='{}')
-    batch_plan.add_argument('--start-monitor', action=argparse.BooleanOptionalAction, default=True)
+    batch_plan.add_argument('--start-monitor', action=argparse.BooleanOptionalAction, default=None)
     batch_plan.add_argument('--monitor-settings', help='JSON coordinator settings')
     batch_plan.add_argument('--compact', action=argparse.BooleanOptionalAction, default=True)
     batch_start = sub.add_parser('batch-start')
     batch_start.add_argument('batch_id'); batch_start.add_argument('review_token')
     batch_start.add_argument('--confirmation-note', required=True)
+    sub.add_parser('batch-advance').add_argument('batch_id')
+    sub.add_parser('batch-refresh').add_argument('batch_id')
     batch_status = sub.add_parser('batch-status')
     batch_status.add_argument('batch_id'); batch_status.add_argument('--limit', type=int, default=50)
     batch_status.add_argument('--offset', type=int, default=0)
@@ -483,6 +485,10 @@ def _main():
                     json.loads(args.monitor_settings) if args.monitor_settings else None, args.compact)
             elif action == 'start':
                 data = batches.start(args.batch_id, args.review_token, args.confirmation_note)
+            elif action == 'advance':
+                data = batches.advance(args.batch_id)
+            elif action == 'refresh':
+                data = batches.refresh(args.batch_id)
             elif action == 'status':
                 data = batches.status(args.batch_id, args.limit, args.offset, args.include_completed)
             elif action == 'resume':

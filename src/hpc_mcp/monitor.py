@@ -67,6 +67,10 @@ def settings_from(values):
         raise ValueError(str(error)) from error
 
 
+class CoordinatorBusy(ValueError):
+    """A bounded dispatch cycle already holds the coordinator lock."""
+
+
 @contextmanager
 def state_lock(history, name, blocking=True):
     path = history.root / name
@@ -77,7 +81,7 @@ def state_lock(history, name, blocking=True):
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         except BlockingIOError as error:
-            raise ValueError('coordinator is already running') from error
+            raise CoordinatorBusy('coordinator is already running') from error
         yield
 
 
@@ -250,28 +254,39 @@ class MonitorService:
             db.execute('UPDATE monitor_runs SET data=? WHERE run_id=?', (json.dumps(value), run_id))
         return {'ok': True, 'monitor': value, 'notes': ['Existing sync workers continue; this does not cancel the scheduler job.']}
 
-    def start(self, settings=None, foreground=False):
+    def start(self, settings=None, foreground=False, *, until_idle=False):
         from .installation_guard import child_lease
         with child_lease('coordinator', self.history.root, self.jobs.config_path) as lease:
-            return self._start(settings, foreground, lease)
+            return self._start(settings, foreground, lease, until_idle)
 
-    def _start(self, settings, foreground, lease):
+    def _start(self, settings, foreground, lease, until_idle):
         requested = settings_from(settings) if settings is not None else None
         with state_lock(self.history, 'monitor-control.lock'):
             current = self.runtime()
-            if process_alive(current) or (current.get('state') == 'starting' and not current.get('pid')
-                    and time.time() - current.get('started_epoch', 0) < 30):
+            alive = process_alive(current)
+            if alive and current.get('state') == 'idle':
+                # Retirement was committed under this control lock; wait for its final unlock
+                # before starting a successor that takes the singleton lock non-blockingly.
+                with state_lock(self.history, 'monitor-daemon.lock'):
+                    alive = False
+            starting = (current.get('state') == 'starting' and not current.get('pid')
+                        and time.time() - current.get('started_epoch', 0) < 30)
+            if alive or starting:
                 if foreground:
                     raise ValueError('coordinator already running; stop it before foreground service startup')
                 if requested and asdict(requested) != current['settings']:
                     raise ValueError('stop the coordinator before changing settings')
+                if current.get('stop_requested'):
+                    raise ValueError('coordinator is stopping; retry start after it exits')
+                if not until_idle and current.get('until_idle'):
+                    current = self.runtime_update(current['instance_id'], until_idle=False)
                 return {'ok': True, 'already_running': True, 'runtime': current}
             effective = requested or settings_from(current.get('settings'))
             instance_id = 'mon_' + uuid.uuid4().hex
             value = {'instance_id': instance_id, 'state': 'starting', 'settings': asdict(effective),
                      'clusters': {name: asdict(c) for name, c in self.jobs.clusters.items()},
                      'config_path': str(self.jobs.config_path) if self.jobs.config_path else None,
-                     'stop_requested': False, 'started_at': now(), 'started_epoch': time.time()}
+                     'stop_requested': False, 'until_idle': until_idle, 'started_at': now(), 'started_epoch': time.time()}
             if not value['clusters'] and any(e['enabled'] for e in self.entries()):
                 raise ValueError('load the cluster configuration before starting registered monitors')
             with self.history.connect() as db:
@@ -296,6 +311,30 @@ class MonitorService:
                 self.runtime_update(instance_id, state='failed', error=str(error))
                 raise
         return {'ok': True, 'runtime': self.runtime()}
+
+    def retire_if_idle(self, instance_id):
+        # Serialize the decision with a concurrent start/adoption. Check future work too:
+        # a queued job, a backed-off poll or a worker between cycles is still active.
+        with state_lock(self.history, 'monitor-control.lock'):
+            runtime = self.runtime()
+            if runtime.get('instance_id') != instance_id or not runtime.get('until_idle'):
+                return False
+            with self.history.connect() as db:
+                active = db.execute("""
+                    SELECT EXISTS(SELECT 1 FROM workflows
+                        WHERE json_extract(data,'$.enabled')=1
+                        AND coalesce(json_extract(data,'$.background'),1)=1)
+                    OR EXISTS(SELECT 1 FROM runs WHERE json_extract(data,'$.lifecycle.enabled')=1
+                        AND coalesce(json_extract(data,'$.lifecycle.background'),1)=1)
+                    OR EXISTS(SELECT 1 FROM monitor_runs WHERE json_extract(data,'$.enabled')=1
+                        AND json_extract(data,'$.stage') NOT IN ('complete','needs_attention'))
+                    OR EXISTS(SELECT 1 FROM operations
+                        WHERE json_extract(data,'$.state') IN ('queued','running'))
+                """).fetchone()[0]
+            if active:
+                return False
+            self.runtime_update(instance_id, state='idle', stopped_at=now())
+            return True
 
     def stop(self):
         with state_lock(self.history, 'monitor-control.lock'):

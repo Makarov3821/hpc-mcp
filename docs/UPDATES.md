@@ -53,7 +53,7 @@ hpc-mcp --config /ABS/clusters.toml --state-dir /ABS/state \
 - recommended_entrypoints、compatibility_startup_option 和 target_startup_option。切换时保留现有 Python、绝对配置／状态路径及其他启动参数，不能只复制 serve 子参数丢弃其他设置。
 - minimum_python、manual_migration_required、full_verification_required、required_upgrade_checks、behavior_changes、client_reload_required。
 
-`client_config_modified=false`、`task_data_migrated=false` 表明本次只读预览；不会迁移、重新准备或重交历史任务。当前 batch 隐藏手工准备／提交／同步与进阶工作流入口，日常一张或多张输入均使用 batch_plan／batch_start／batch_status；需要手工兼容入口时显式选择 advanced。动态应用 prepare 工具也只在 advanced 中发现，已注册 handler 仍可通过 batch 使用。验收应检查选定模式与必要入口，不固定工具数量。
+`client_config_modified=false`、`task_data_migrated=false` 表明本次只读预览；不会迁移、重新准备或重交历史任务。当前 batch 隐藏手工准备／提交、阻塞式同步与进阶工作流入口，日常一张或多张输入均使用 batch_plan／batch_start，后续可按需 batch_advance、batch_refresh 或异步回传；需要手工兼容入口时显式选择 advanced。动态应用 prepare 工具也只在 advanced 中发现，已注册 handler 仍可通过 batch 使用。验收应检查选定模式与必要入口，不固定工具数量。
 
 ## 固定目标的元数据契约
 

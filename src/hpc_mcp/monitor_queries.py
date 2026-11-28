@@ -64,8 +64,12 @@ def query_runs(jobs, runs, settings):
                     if status and status['state'] != 'unknown' and not (
                             cluster.scheduler == 'lsf' and status['raw_state'] == 'EXIT'
                             and not status.get('termination_reason')):
+                        observed_at = now()
+                        for key in ('reason', 'exit_code', 'exit_reason', 'termination_reason', 'signal'):
+                            status.setdefault(key, None)
                         value = jobs.history.update(run['run_id'], 'status_observed', **status,
-                            status_source=source, last_status_query=now(), status_query_ok=True,
+                            status_source=source, last_status_query=observed_at, last_status_observed=observed_at,
+                            status_query_ok=True,
                             status_diagnostics=[{'command': command, **result.diagnostic()}])
                         observations[run['run_id']] = {'ok': True, 'run': value}
                         pending.remove(run)

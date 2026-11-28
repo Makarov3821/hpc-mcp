@@ -46,7 +46,8 @@ class LifecycleService:
             pass
         return {'ok': True, 'run_id': run_id, 'lifecycle': record,
             'scheduler': {k: run.get(k) for k in
-                ('phase', 'job_id', 'state', 'raw_state', 'status_query_ok', 'last_status_query')},
+                ('phase', 'job_id', 'state', 'raw_state', 'status_source', 'reason', 'exit_reason',
+                 'exit_code', 'status_query_ok', 'last_status_query', 'last_status_observed')},
             'application_result': (monitor or {}).get('application_result') or
                 run.get('application_validation') or {'status': 'unverified'},
             'sync': {k: run.get(k) for k in
@@ -66,7 +67,7 @@ class LifecycleService:
                 "ORDER BY rowid LIMIT ? OFFSET ?", (limit, offset))]
         return {'ok': True, 'lifecycles': [self.get(rid) for rid in ids]}
 
-    def start(self, run_id, resume=False):
+    def start(self, run_id, resume=False, *, background=None):
         with state_lock(self.history, 'lifecycle-' + self.history.get(run_id)['run_id'] + '.lock'):
             run = self.history.get(run_id)
             if run['phase'] in ('abandoned', 'rejected'):
@@ -79,13 +80,15 @@ class LifecycleService:
                 raise SubmissionError('lifecycle_authorization_required',
                     'Approve auto_submit=true for lifecycle submission, or submit manually first.')
             previous = run.get('lifecycle') or {}
+            if background is None:
+                background = previous.get('background', True)
             if previous.get('stage') == 'complete' and previous.get('authorization_token') == run['submission_plan_token'] and not resume:
                 return self.get(run_id)
             if previous.get('enabled') and previous.get('authorization_token') == run['submission_plan_token'] and not resume:
                 return self.get(run_id)
             if previous.get('stage') == 'needs_attention' and not resume:
                 raise ValueError('inspect the failed step and explicitly call job_lifecycle_resume')
-            if run['phase'] == 'submitted':
+            if background and run['phase'] == 'submitted':
                 reset_monitor = False
                 if resume:
                     try:
@@ -94,7 +97,7 @@ class LifecycleService:
                         pass
                 self.monitor.watch([run_id], True, plan['automation']['sync_options'],
                     plan['automation']['cleanup_policy'], reset=reset_monitor, _lifecycle=True)
-            self.save(run_id, enabled=True, stage='ready', failed_step=None, last_error=None,
+            self.save(run_id, enabled=True, background=background, stage='ready', failed_step=None, last_error=None,
                 authorization_token=run['submission_plan_token'], next_check_at=0,
                 created_at=previous.get('created_at') or now())
         return self.get(run_id)
@@ -128,7 +131,14 @@ class LifecycleService:
                 if record['authorization_token'] != run['submission_plan_token']:
                     raise SubmissionError('submission_plan_changed', 'Lifecycle approval changed; resume explicitly.')
                 if run['phase'] != 'submitted':
-                    if owner(self.history, run_id):
+                    workflow_owner = owner(self.history, run_id)
+                    if workflow_owner:
+                        from .workflow import WorkflowService
+                        workflow = WorkflowService(self.jobs).get(workflow_owner['workflow_id'])['workflow']
+                        task = workflow['tasks'][workflow_owner['task_id']]
+                        if task['stage'] in ('blocked', 'needs_attention'):
+                            step = 'workflow_submission'
+                            raise ValueError(task.get('last_error') or 'Inspect the blocked workflow task.')
                         self.save(run_id, stage='awaiting_workflow',
                             next_check_at=self.clock() + poll_interval_seconds)
                         return self.get(run_id)
@@ -195,6 +205,7 @@ class LifecycleService:
     def due(self, limit=50):
         with self.history.connect() as db:
             rows = db.execute("SELECT run_id FROM runs WHERE json_extract(data,'$.lifecycle.enabled')=1 "
+                "AND coalesce(json_extract(data,'$.lifecycle.background'),1)=1 "
                 "AND json_extract(data,'$.lifecycle.next_check_at')<=? "
                 "ORDER BY json_extract(data,'$.lifecycle.next_check_at'),rowid LIMIT ?",
                 (self.clock(), limit)).fetchall()

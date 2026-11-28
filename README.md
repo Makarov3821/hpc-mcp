@@ -120,7 +120,7 @@ agent 首次改造用户源码：普通 LSF／Slurm 脚本作为生成目标，�
 3. setup_flow_step(application_review_request) 返回固定材料；agent 启动全新上下文 reviewer，不共享改造对话或作者结论。
 4. setup_flow_step(application_review_submit) 原样保存报告；revise 时按意见修订、安装新版本再审阅。没有独立 reviewer 能力时等待，不能模拟报告。
 5. pass 后展示 confirmation_plan，用户核对，再 setup_flow_confirm 激活。配置／报告变化或旧 token 不能授权；重启 MCP 刷新应用工具。
-6. 日常默认 batch_plan → 用户确认 → batch_start → 按需 batch_status，单个输入也使用一项 tasks；批次内部通过注册 handler 准备独立 run。真实小任务完成后核对应用判据，激活不等于真实验证通过。application_prepare／job_submit 等低层接口用于明确的仅准备、手动操作或诊断。
+6. 日常默认 batch_plan → 用户确认 → batch_start → 按需 batch_advance／batch_refresh，单个输入也使用一项 tasks；批次内部通过注册 handler 准备独立 run。真实小任务完成后核对应用判据，激活不等于真实验证通过。application_prepare／job_submit 等低层接口用于明确的仅准备、手动操作或诊断。
 
 未注册软件返回 application_not_registered，并请求用户提供模板。不会猜测软件路径、MPI 环境或 Slurm 转换；未迁移的 packing／批量扫描明确排除，多任务用多个独立 run 与 workflow 管理。
 
@@ -219,11 +219,11 @@ OpenCode 的 `timeout` 是工具发现超时（毫秒）；长耗时调用的执
 
 日常维护使用默认可用的 local_cache_cleanup、cluster_work_cleanup：默认预览保留 7 天后的候选数据，用户确认精确 token 后批量执行。未明确释放保留声明的任务、活动任务、待恢复安装和未校验的结果保留；最新归位输出、项目输入与历史不删。集群工具仅清理已登记的 work_root/run_id，不清空根目录或未知文件夹。类别、筛选、签名审批及 CLI 见 [缓存与工作目录清理](docs/MAINTENANCE.md)。
 
-默认 `serve` 使用 `batch` 工具模式：单个和多个输入统一走 batch_plan／batch_start／batch_status，不暴露 application_prepare、专属 prepare、逐项 job_submit／job_sync、模板提交或高级 workflow 等替代计算入口。安装／适配管理、参数发现、历史、取消、诊断和全局监控仍可用。settings_get.tool_catalog 返回当前模式与隐藏列表。CLI 和内部单任务模块继续保留，任务历史与后台进程不变。
+默认 `serve` 使用 `batch` 工具模式：单个和多个输入统一走 batch_plan／batch_start／batch_advance，按需 batch_status／batch_refresh，不暴露 application_prepare、专属 prepare、逐项 job_submit／job_sync、模板提交或高级 workflow 等替代计算入口。安装／适配管理、参数发现、历史、取消、诊断和全局监控仍可用。settings_get.tool_catalog 返回当前模式与隐藏列表。CLI 和内部单任务模块继续保留，任务历史与后台进程不变。
 
 仅在用户明确需要手动操作或高级依赖时，使用 CLI，或将服务启动参数改为 `serve --tool-profile advanced` 并重启 MCP；该模式恢复完整工具集，仍执行原有授权检查。模式在启动时固定，agent 不应为了绕过失败自动切换。升级后旧客户端的工具缓存需要重启刷新；已有 run 直接恢复，不重新提交。
 
-**日常计算默认使用 batch，单个输入也一样。** agent 生成输入卡后，同一请求、集群与项目的输入放入同一个 tasks 列表，一次 batch_plan；核对整批脚本／输入哈希、回传与自动动作，用户确认一个 token 后 batch_start。MCP 内部逐项准备、授权和登记，默认启动／复用后台协调器完成提交、跟踪、检查和归位，agent 只需按需 batch_status，无需逐个 prepare／submit／check，也不要为每张卡单独建批次。每项仍有独立 run 和远程目录；准备失败或输出冲突阻止整批提交，重复请求不会重交。完整参数、定向恢复和 CLI 见 [批量计算](docs/BATCH.md)。低层工具用于用户明确要求的手动操作、仅准备、已有 run 恢复或高级依赖流程；已有 run 不重新准备成新批次。
+**日常计算默认使用 batch，单个输入也一样。** agent 生成输入卡后，同一请求、集群与项目的输入放入同一个 tasks 列表，一次 batch_plan；核对整批脚本／输入哈希、回传与自动动作，用户确认一个 token 后 batch_start。MCP 内部逐项准备、授权和登记，默认在当前会话推进一轮，以每项 job_id 确认提交；剩余任务由 batch_advance 继续。关闭客户端后集群继续计算。重连时用 batch_refresh 查调度器，job_sync_preview／job_sync_start 取回结果；只有创建批次时显式 start_monitor=true 才启用后台托管。批次按需启动的协调器完成后台任务后自行退出。同一批次可以包含多张输入卡。每项仍有独立 run 和远程目录；准备失败或输出冲突阻止整批提交，重复请求不会重交。完整参数、定向恢复和 CLI 见 [批量计算](docs/BATCH.md)。低层工具用于用户明确要求的手动操作、仅准备、已有 run 恢复或高级依赖流程；已有 run 不重新准备成新批次。
 
 需要 agent 退出后仍能推进完整任务时，先在 job_submission_plan 中明确批准 auto_submit／auto_sync 及回传、清理范围，再 job_authorize、job_lifecycle_start、monitor_start。用 job_lifecycle_get 读取持久进度和 pending_action；遇到 needs_attention 检查 failed_step 后 job_lifecycle_resume，已确认作业不重交。调度状态、应用判据和同步结果分别返回；无判据为 unverified，失败保留诊断数据，自动远程清理还要求共享保留声明全部释放，并在调度成功、判据通过且输出校验后执行。详见 [计算生命周期与恢复](docs/LIFECYCLE.md)。
 

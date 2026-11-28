@@ -15,8 +15,8 @@ ADVANCED_TOOLS = frozenset({
     'profile_get', 'profile_list',
     'script_generate', 'job_prepare_generated',
     'template_import', 'template_list', 'template_get', 'template_plan', 'template_run',
-    'job_prepare', 'job_submission_plan', 'job_authorize', 'job_submit', 'job_status',
-    'job_sync_preview', 'job_sync_start', 'job_sync',
+    'job_prepare', 'job_submission_plan', 'job_authorize', 'job_submit',
+    'job_sync',
     'job_cache_cleanup', 'job_storage_cleanup', 'job_remote_cleanup', 'input_cache_cleanup',
 })
 

@@ -346,6 +346,7 @@ class WorkflowService:
     def next_due(self):
         with self.jobs.history.connect() as db:
             row = db.execute("SELECT id FROM workflows WHERE json_extract(data,'$.enabled')=1 "
+                "AND coalesce(json_extract(data,'$.background'),1)=1 "
                 "AND json_extract(data,'$.next_tick_at')<=? ORDER BY json_extract(data,'$.next_tick_at'),rowid LIMIT 1",
                 (self.clock(),)).fetchone()
         return row[0] if row else None

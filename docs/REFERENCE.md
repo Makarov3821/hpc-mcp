@@ -6,7 +6,7 @@ MCP 字典工具同时提供 JSON 文本内容及 `structuredContent` 对象，�
 
 默认额外提供 local_cache_cleanup、cluster_work_cleanup，完整参数见 [MAINTENANCE.md](MAINTENANCE.md)。dry_run=true 预览返回 review_token；确认后 dry_run=false、review_token、confirmation_note 执行原范围。默认 older_than_seconds=604800、include_failed=false、limit=100、offset=0，支持 cluster／project_root／run_ids；本地另有 categories／max_input_cache_bytes。维护批准独立于作业计划，strict 模式需要对应签名，不自动安装定时任务。
 
-默认 `serve`／`serve --tool-profile batch`：单个或多个任务统一走 batch_plan、batch_start、batch_status，管理控制为 batch_pause／resume／review。单任务准备／授权／提交／同步、模板提交、高级 workflow、旧 profile 读取与手动作业清理仅在 `serve --tool-profile advanced` 暴露；下面列出的完整参考包含这些高级接口，CLI 始终保留。切换需要重启连接，不迁移状态或重交任务。
+默认 `serve`／`serve --tool-profile batch`：单个或多个任务统一走 batch_plan、batch_start、batch_advance；batch_status 查本地，batch_refresh 查调度器，管理控制为 batch_pause／resume／review。默认支持 job_status 和异步同步的预览、启动及查询。单任务准备／授权／提交、阻塞式 job_sync、模板提交、高级 workflow、旧 profile 读取与手动作业清理仅在 `serve --tool-profile advanced` 暴露；下面列出的完整参考包含这些高级接口，CLI 始终保留。切换需要重启连接，不迁移状态或重交任务。
 
 安装／集群接入／脚本适配、application_list/get、历史、取消、日志、回执恢复、用量及全局监控仍默认可用。settings_get.tool_catalog 提供精确隐藏列表；不自动切换高级模式。默认隐藏工具不仅不显示，tools/call 也不可调用；已有后台服务直接复用核心模块，不受目录曝光影响。
 
@@ -331,7 +331,7 @@ gaussian_prepare 不再内置。安装并激活 gaussian handler 后，advanced 
 
 ## 同步预检、续传与异步操作
 
-`job_sync` 增加 `resume?`、`max_file_bytes?`、`max_total_bytes?`、`reserve_bytes?` 和 `stable_only=false`。除 stable_only 外省略使用集群默认值：
+`job_sync` 增加 `resume?`、`max_file_bytes?`、`max_total_bytes?`、`reserve_bytes?` 和 `stable_only=false`。高级 job_sync 的省略项沿用既有默认值。默认 batch 模式的 job_sync_preview 和 job_sync_start 从已确认计划继承参数，超出授权范围的请求被拒绝。
 
 | 集群设置 | 默认值 | 约束 |
 | --- | --- | --- |

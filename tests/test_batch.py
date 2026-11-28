@@ -34,8 +34,7 @@ class BatchTests(unittest.TestCase):
 
     def plan(self, **options):
         args = dict(request_key='test-request', name='Test batch', cluster='lsf',
-            project_root=str(self.root), tasks=self.tasks, limits={'poll_interval_seconds': 5},
-            start_monitor=False)
+            project_root=str(self.root), tasks=self.tasks, limits={'poll_interval_seconds': 5})
         args.update(options)
         return self.batches.plan(**args)
 
@@ -61,8 +60,16 @@ class BatchTests(unittest.TestCase):
             value = self.plan(compact=False)
             self.assertTrue(value['ok'], value)
             self.assertEqual(len(value['plan']['workflow_plan']['runs']), 2)
-            self.start(value)
             transport.assert_not_called()
+        with patch.object(self.batches.monitor, 'start') as monitor:
+            started = self.start(value)
+            monitor.assert_not_called()
+        self.assertEqual(started['confirmed_submissions'], 1)
+        self.assertEqual(started['dispatch_mode'], 'foreground')
+        self.assertEqual({t['job_id'] for t in started['tasks']}, {None, '4242'})
+        self.assertEqual(self.batches.lifecycles.due(), [])
+        after_poll = WorkflowService(self.jobs, clock=lambda: time.time() + 300)
+        self.assertIsNone(after_poll.next_due())
         result = self.advance(value['batch_id'])
         self.assertEqual(result['stage'], 'complete', result)
         self.assertEqual(result['counts'], {'complete': 2})
@@ -208,8 +215,8 @@ class BatchTests(unittest.TestCase):
 
     def test_failed_upload_retries_only_selected_task_without_resubmitting_successes(self):
         value = self.plan()
-        self.start(value)
         self.jobs.transfer.fail_upload = True
+        self.start(value)
         self.advance(value['batch_id'], cycles=1)
         self.jobs.transfer.fail_upload = False
         self.batches.resume(value['batch_id'], ['one'])
@@ -274,7 +281,7 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['task_count'], 2)
 
-    def test_default_start_runs_detached_batch_without_per_task_client_calls(self):
+    def test_opted_in_batch_completes_and_coordinator_exits(self):
         from dataclasses import asdict
         from hpc_mcp.config import ConfigManager
         fixture = self.fixture.fixture
@@ -286,6 +293,8 @@ class BatchTests(unittest.TestCase):
         ConfigManager(config, {}).set('lsf', {'ssh_host': 'alias', 'scheduler': 'lsf',
             'work_root': str(fixture.remote)})
         self.jobs.config_path = config
+        foreground = self.plan(request_key='foreground')
+        self.assertEqual(self.start(foreground)['confirmed_submissions'], 1)
         value = self.plan(start_monitor=True, monitor_settings=asdict(self.fixture.settings),
             automation={'release_policy': {'strategy': 'after_verified_sync',
                 'required_outputs': ['results/value.txt'], 'allow_unverified_application': True}})
@@ -306,8 +315,62 @@ class BatchTests(unittest.TestCase):
             time.sleep(0.1)
         self.assertEqual(status['stage'], 'complete', status)
         self.assertTrue(all(t['finalization']['cleanup_ready'] for t in status['tasks']), status)
-        self.assertEqual((self.root / 'submissions').read_text(), '2')
+        self.assertEqual((self.root / 'submissions').read_text(), '3')
+        self.assertEqual(self.batches.status(foreground['batch_id'])['confirmed_submissions'], 1)
         self.assertTrue(all((d / 'results/value.txt').is_file() for d in self.directories))
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and self.batches.monitor.status()['runtime']['alive']:
+            time.sleep(0.1)
+        runtime = self.batches.monitor.status()['runtime']
+        self.assertFalse(runtime['alive'])
+        self.assertEqual(runtime['state'], 'idle')
+
+    def test_reconnect_recovers_lost_receipt_then_advances_remaining_task(self):
+        value = self.plan()
+        self.jobs.transport.lose_response = True
+        started = self.start(value)
+        self.assertEqual(started['confirmed_submissions'], 0)
+        self.assertIn('submission_unknown', [t['submission_phase'] for t in started['tasks']])
+        self.assertEqual((self.root / 'submissions').read_text(), '1')
+        reconnected = BatchService(self.jobs)
+        reconnected.workflows.clock = lambda: self.fixture.epoch[0]
+        self.fixture.advance(10)
+        result = reconnected.advance(value['batch_id'])
+        self.assertEqual(result['confirmed_submissions'], 2)
+        self.assertCountEqual([r['recovered'] for r in result['advance']['confirmed']], [True, False])
+        self.assertEqual((self.root / 'submissions').read_text(), '2')
+        again = reconnected.advance(value['batch_id'])
+        self.assertTrue(again['advance']['deferred'])
+        self.assertEqual((self.root / 'submissions').read_text(), '2')
+        refreshed = reconnected.refresh(value['batch_id'])
+        self.assertTrue(all(t['fresh'] for t in refreshed['tasks']))
+        self.assertEqual(refreshed['status_commands'], 1)
+
+    def test_default_preview_inherits_approved_scope_and_rejects_wider_selection(self):
+        from hpc_mcp.submission import SubmissionError
+        value = self.plan(automation={'sync_options': {'includes': ['results/value.txt']}})
+        run_id = next(t['run_id'] for t in self.start(value)['tasks'] if t['job_id'])
+        preview = self.jobs.job_sync_preview(run_id, approved_defaults=True)
+        self.assertEqual([f['path'] for f in preview['files']], ['results/value.txt'])
+        with patch.object(self.jobs.transfer, 'run') as transfer:
+            with self.assertRaises(SubmissionError):
+                self.jobs.job_sync_preview(run_id, includes=['*.log'], approved_defaults=True)
+            transfer.assert_not_called()
+
+    def test_legacy_plan_keeps_enrollment_only_start_and_original_request_default(self):
+        from hpc_mcp.onboarding_store import digest
+        plan = self.plan(start_monitor=True)
+        value = self.batches.get(plan['batch_id'])
+        value.pop('dispatch_mode')
+        del value['frozen_plan']['coordinator']['dispatch_mode']
+        self.batches.save(value, review_token=digest(value['frozen_plan']))
+        replayed = self.plan()
+        self.assertEqual(replayed['review_token'], value['review_token'])
+        with patch.object(self.batches.monitor, 'start') as monitor:
+            result = self.start(replayed)
+        monitor.assert_called_once_with(value['monitor_settings'], until_idle=False)
+        self.assertEqual(result['dispatch_mode'], 'legacy')
+        self.assertEqual(result['confirmed_submissions'], 0)
 
 
 class BatchApplicationTests(unittest.TestCase):

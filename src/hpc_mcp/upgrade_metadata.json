@@ -22,13 +22,10 @@
     "job_prepare",
     "job_prepare_generated",
     "job_remote_cleanup",
-    "job_status",
     "job_storage_cleanup",
     "job_submission_plan",
     "job_submit",
     "job_sync",
-    "job_sync_preview",
-    "job_sync_start",
     "monitor_unwatch",
     "monitor_watch",
     "profile_get",
@@ -49,7 +46,9 @@
   "recommended_calculation_tools": [
     "batch_plan",
     "batch_start",
-    "batch_status"
+    "batch_advance",
+    "batch_status",
+    "batch_refresh"
   ],
   "dynamic_prepare_tools_profile": "advanced",
   "renamed_tools": [],
@@ -61,8 +60,8 @@
   "full_verification_required": false,
   "required_upgrade_checks": ["history", "sdk", "dependencies"],
   "migration_notes": [
-    "Daily calculations use batch_plan, batch_start and batch_status for one or multiple inputs.",
-    "The batch catalog hides manual prepare, submit, sync and advanced workflow entrypoints; use an explicitly selected advanced profile for compatibility.",
+    "New batches default to foreground dispatch. Continue with batch_advance; use job_status and approved asynchronous sync on demand. Existing frozen plans retain their dispatch behavior.",
+    "The batch catalog hides manual prepare, submit, synchronous sync and advanced workflow entrypoints; use an explicitly selected advanced profile for compatibility.",
     "Application-specific prepare tools are discovered only in the advanced profile after restarting; registered handlers remain usable through batch_plan.",
     "Tool-profile changes do not migrate, recreate or resubmit existing tasks.",
     "Protected Linux entrypoints register installation use before loading business modules. All clients and maintenance commands must share the same control directory; inspect and stop legacy clients before the first guarded upgrade. The standalone executor supports pinned upgrades with backups, quick/full acceptance and explicit recovery; reconnect clients to confirm their startup identity."

@@ -178,6 +178,13 @@ def authorize_locked(jobs, run, token, note, workflow_context=None):
     return {'ok': True, 'run_id': run['run_id'], 'authorization': approved}
 
 
+def approved_sync_options(jobs, run, overrides):
+    plan, _ = receipt(jobs, run, verify_files=False)
+    options = options_from(plan['sync'])
+    options.update({k: v for k, v in (overrides or {}).items() if v is not None})
+    return options
+
+
 def sync_guard(jobs, run, options=None, expected_token=None):
     plan, _ = receipt(jobs, run, verify_files=False)
     if expected_token and expected_token != run['submission_plan_token']:

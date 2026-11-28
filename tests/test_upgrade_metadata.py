@@ -80,7 +80,7 @@ class UpgradeMetadataTests(unittest.TestCase):
         self.assertEqual(migration['target_effective_tool_profile'], 'batch')
         self.assertIn('job_submit', migration['newly_hidden_tools'])
         self.assertEqual(migration['recommended_entrypoints'],
-                         ['batch_plan', 'batch_start', 'batch_status'])
+                         ['batch_plan', 'batch_start', 'batch_advance', 'batch_status', 'batch_refresh'])
         request = network.call_args_list[-1].args[0]
         self.assertEqual(request.full_url, API + '/contents/' + METADATA_PATH + '?ref=' + 'b' * 40)
         self.assertEqual(migration['target_metadata']['target_commit'], 'b' * 40)

@@ -420,8 +420,12 @@ class JobService:
                         status.get("termination_reason"):
                     break
         if candidate:
+            observed_at = now()
+            for key in ('reason', 'exit_code', 'exit_reason', 'termination_reason', 'signal'):
+                candidate.setdefault(key, None)
             updated = self.history.update(run_id, "status_observed", **candidate,
-                last_status_query=now(), status_query_ok=True, status_diagnostics=diagnostics)
+                last_status_query=observed_at, last_status_observed=observed_at,
+                status_query_ok=True, status_diagnostics=diagnostics)
             return {"ok": True, "run": updated}
         # Preserve the last observation; missing data is not evidence of success or failure.
         updated = self.history.update(run_id, "status_unavailable", last_status_query=now(),
@@ -652,19 +656,33 @@ class JobService:
     def job_sync_preview(self, run_id: str, mode: str | None = None,
                          includes: list[str] | None = None, excludes: list[str] | None = None,
                          max_file_bytes: int | None = None, max_total_bytes: int | None = None,
-                         reserve_bytes: int | None = None, timeout: int | None = None) -> dict:
+                         reserve_bytes: int | None = None, timeout: int | None = None, *, approved_defaults=False) -> dict:
         from .sync_support import preview, positive
         with self.history.lock(run_id):
             run = self.history.get(run_id)
             if run["phase"] != "submitted":
                 raise ValueError("preview requires a confirmed submitted run")
             cluster = self._cluster(run)
+            target = Path(run["project_root"]) if run.get("project_root") else self.history.root / run_id
+            if approved_defaults:
+                from .submission import approved_sync_options, sync_guard
+                options = approved_sync_options(self, run, dict(mode=mode, includes=includes,
+                    excludes=excludes, max_file_bytes=max_file_bytes, max_total_bytes=max_total_bytes,
+                    reserve_bytes=reserve_bytes, timeout=timeout))
+                sync_guard(self, run, options)
+                mode, includes, excludes = options['mode'], options['includes'], options['excludes']
+                max_file_bytes, max_total_bytes = options['max_file_bytes'], options['max_total_bytes']
+                reserve_bytes, timeout = options['reserve_bytes'], options['timeout']
+                if options['destination']:
+                    target = Path(options['destination'])
+                cluster = replace(cluster, transfer_checksum=options['checksum'],
+                                  transfer_compress=options['compress'])
             policy = replace(cluster, output_mode=("filtered" if includes is not None else run.get("output_mode", "filtered")) if mode is None else mode,
                              output_include=run["outputs"] if includes is None else includes,
                              output_exclude=run.get("output_exclude", []) if excludes is None else excludes,
                              transfer_timeout=cluster.transfer_timeout if timeout is None else timeout)
             result = preview(self, run, cluster, policy,
-                Path(run["project_root"]) if run.get("project_root") else self.history.root / run_id,
+                target,
                 positive(cluster.max_output_file_bytes if max_file_bytes is None else max_file_bytes, "max_file_bytes"),
                 positive(cluster.max_output_bytes if max_total_bytes is None else max_total_bytes, "max_total_bytes"),
                 positive(cluster.sync_reserve_bytes if reserve_bytes is None else reserve_bytes, "reserve_bytes", True))
@@ -725,9 +743,9 @@ class JobService:
             return {"ok": True, "run_id": run_id, "dry_run": dry_run, "candidates": candidates,
                     "bytes": sum(c["bytes"] for c in candidates)}
 
-    def job_sync_start(self, run_id: str, options: dict | None = None) -> dict:
+    def job_sync_start(self, run_id: str, options: dict | None = None, *, approved_defaults=False) -> dict:
         from .operations import start
-        return start(self, run_id, options)
+        return start(self, run_id, options, approved_defaults=approved_defaults)
 
     def job_sync_operation(self, operation_id: str) -> dict:
         from .operations import inspect
