@@ -1,4 +1,4 @@
-# Copy to clusters.toml and replace SSH aliases and paths.
+# Legacy cluster examples. Copy to config.toml and replace SSH aliases and paths.
 [clusters.lsf_example]
 ssh_host = "my-lsf"
 scheduler = "lsf"

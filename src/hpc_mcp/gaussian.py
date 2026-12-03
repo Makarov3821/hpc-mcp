@@ -100,14 +100,14 @@ def inspect_text(text: str, filename: str) -> dict:
                       "Extensionless checkpoint paths are reported with .chk; review target installation behavior."]}
 
 
-def gaussian_inspect(input_file: str) -> dict:
+def gaussian_inspect(input_file: str, max_bytes: int = MAX_CARD_BYTES) -> dict:
     path = Path(input_file).expanduser()
     if path.suffix.lower() not in (".gjf", ".com") or path.is_symlink() or not path.is_file():
         raise ValueError("input_file must be a regular .gjf/.com file")
     with path.open("rb") as stream:
-        raw = stream.read(MAX_CARD_BYTES + 1)
-    if len(raw) > MAX_CARD_BYTES:
-        raise ValueError("Gaussian card exceeds 4 MiB")
+        raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"Gaussian card exceeds inspection.gaussian_card_bytes={max_bytes}")
     result = inspect_text(raw.decode("utf-8"), path.name)
     for field in result["fields"]:
         if "path" in field:

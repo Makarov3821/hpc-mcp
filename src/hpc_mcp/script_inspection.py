@@ -12,7 +12,8 @@ from .jobs import relative_path
 
 
 class ScriptInspector:
-    def __init__(self, service=None):
+    def __init__(self, service=None, config_path=None):
+        self.config_path = config_path
         self.service = service
 
     def inspect(self, script_path, cluster=None, max_bytes=262144):
@@ -53,7 +54,9 @@ class ScriptInspector:
         source.update(sha256=hashlib.sha256(data).hexdigest(), size=len(data))
         if str(script_path).endswith('.py') or (text.startswith('#!') and 'python' in text.splitlines()[0]):
             from .python_inspection import analyze_python
-            return analyze_python(text, source)
+            from .preferences import effective
+            options = effective(self.config_path, cluster)[0]['inspection']
+            return analyze_python(text, source, options['python_nodes'], options['report_entries'])
         return analyze(text, source)
 
 

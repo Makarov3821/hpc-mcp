@@ -5,6 +5,8 @@ __pycache__/
 build/
 dist/
 .ruff_cache/
+config.toml
+config.toml.lock
 clusters.toml
 clusters.toml.lock
 .clusters-*

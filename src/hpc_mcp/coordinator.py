@@ -66,18 +66,18 @@ def _run():
                     summary = engine.tick()
                     if time.monotonic() >= next_lifecycle_cycle and not lifecycles.stopping():
                         summary['lifecycles'] = []
-                        submitted = False
+                        submitted = 0
                         for run_id in lifecycles.due(settings.max_jobs_per_cycle):
                             if lifecycles.stopping():
                                 break
                             run = service.jobs.history.get(run_id)
                             needs_submit = run['phase'] in ('prepared', 'uploading', 'upload_failed')
-                            if submitted and needs_submit:
+                            if needs_submit and submitted >= settings.max_lifecycle_submissions_per_cycle:
                                 continue
                             result = lifecycles.tick(run_id, settings.poll_interval_seconds)
                             summary['lifecycles'].append({'run_id': run_id,
                                 'stage': result['lifecycle']['stage']})
-                            submitted = submitted or needs_submit
+                            submitted += int(needs_submit)
                         next_lifecycle_cycle = time.monotonic() + settings.poll_interval_seconds
                     if workflow_id and not workflows.stopping():
                         remaining = settings.max_status_commands_per_cycle - summary['status_commands']

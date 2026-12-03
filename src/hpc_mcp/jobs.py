@@ -53,9 +53,9 @@ class JobService:
                  transfer=None, config_path=None):
         self.clusters = clusters
         self.config_path = Path(config_path).expanduser().resolve() if config_path else None
-        self.history = History(state_dir)
-        self.transport = transport if transport is not None else SSHTransport()
-        self.transfer = transfer if transfer is not None else Transfer()
+        self.history = History(state_dir, self.config_path)
+        self.transport = transport if transport is not None else SSHTransport(self.config_path)
+        self.transfer = transfer if transfer is not None else Transfer(self.config_path)
 
     def refresh_clusters(self):
         if self.config_path is not None:
@@ -95,7 +95,7 @@ class JobService:
                     template_context: dict | None = None,
                     application_context: dict | None = None,
                     generation_context: dict | None = None, prepared_run_id: str | None = None,
-                    trusted_handler: bool = False) -> dict:
+                    trusted_handler: bool = False, planning=None) -> dict:
         self.refresh_clusters()
         if cluster not in self.clusters:
             raise ValueError(f"unknown cluster: {cluster}")
@@ -151,7 +151,7 @@ class JobService:
                 relative = candidate.relative_to(source).as_posix()
                 if (any(fnmatch.fnmatchcase(relative, p) or fnmatch.fnmatchcase(name, p)
                         for p in policy.input_exclude) or
-                        candidate.resolve() == self.history.root or name == ".hpc-mcp-sync" or
+                        candidate.resolve() in (self.history.root, self.config_path) or name == ".hpc-mcp-sync" or
                         (selected is not None and relative not in selected and
                          not any(p.startswith(relative + "/") for p in selected))):
                     skipped.append(name)
@@ -190,6 +190,12 @@ class JobService:
                 destination.write_text(generated_script)
             if not (staged / script).is_file():
                 raise ValueError("script must be a regular included file within input_dir")
+            if planning is None:
+                from .preferences import effective
+                settings = effective(self.config_path, cluster)[0]
+                planning = {**settings['planning'], **settings['finalization']}
+            if (staged / script).stat().st_size > planning['script_bytes']:
+                raise ValueError(f"submission script exceeds planning.script_bytes={planning['script_bytes']}")
             text = (staged / script).read_text()
             if re.search(r"^\s*#SBATCH\s+.*(?:--array\b|-a\b)", text, re.MULTILINE) or \
                     re.search(r"^\s*#BSUB\s+-J\s+.*\[", text, re.MULTILINE):
@@ -207,7 +213,7 @@ class JobService:
                                    "work_root": config.work_root,
                                    "init_scripts": list(config.init_scripts)},
                 "created_at": now(), "phase": "prepared", "state": "unknown",
-                "internal_prefix": ".hpc-mcp",
+                "internal_prefix": ".hpc-mcp", "planning": planning,
                 "job_id": None, "remote_dir": remote, "input_dir": str(source),
                 "snapshot_dir": str(staged), "script": script, "outputs": patterns,
                 "project_root": str(project) if project else None,

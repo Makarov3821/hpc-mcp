@@ -6,9 +6,9 @@ import shlex
 from .execution import absolute
 
 
-def render_setup(steps):
-    if not isinstance(steps, list) or len(steps) > 128:
-        raise ValueError('setup_steps must be a list of at most 128 steps')
+def render_setup(steps, max_steps=128, max_modules=32):
+    if not isinstance(steps, list) or len(steps) > max_steps:
+        raise ValueError(f'setup_steps must be a list of at most {max_steps} steps')
     lines, environment = [], {}
     for step in steps:
         if not isinstance(step, dict):
@@ -18,7 +18,7 @@ def render_setup(steps):
             lines.append('source -- ' + shlex.quote(absolute(step['path'], 'setup source')))
         elif kind == 'module_load' and set(step) == {'kind', 'modules'}:
             modules = step['modules']
-            if (not isinstance(modules, list) or not modules or len(modules) > 32
+            if (not isinstance(modules, list) or not modules or len(modules) > max_modules
                     or any(not isinstance(m, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_./+:-]*', m)
                            for m in modules)):
                 raise ValueError('module_load requires literal module identifiers')

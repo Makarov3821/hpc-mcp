@@ -28,7 +28,7 @@ class QueryBudget:
 
 def query_runs(jobs, runs, settings):
     budget = QueryBudget(jobs.transport, settings.max_status_commands_per_cycle)
-    query_jobs = JobService(jobs.clusters, jobs.history.root, budget, jobs.transfer)
+    query_jobs = JobService(jobs.clusters, jobs.history.root, budget, jobs.transfer, config_path=jobs.config_path)
     groups = {}
     results = {}
     for run in runs:

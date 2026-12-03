@@ -8,6 +8,19 @@
 
 settings_get.tool_catalog 返回模式、隐藏列表和高级启动选项。模式变更需要重启客户端连接，不删除配置或历史，不改变后台任务；advanced 模式也不放宽提交／同步／清理权限。工具模式控制 MCP 接口曝光，不是本地进程安全隔离，也不取消客户端审批。
 
+## 提交限额
+
+| `[batch.limits]` 字段 | 内置值 | 作用范围 |
+|---|---:|---|
+| `submissions_per_minute` | 10 | 单个批次在滚动 60 秒内的提交尝试数 |
+| `max_submissions_per_tick` | 1 | 单轮推进最多提交的任务数 |
+| `max_in_flight` | 2 | 同时在途的任务数，包括已提交且排队中的作业 |
+| `poll_interval_seconds` | 60 | 同一批次两轮推进之间的最短间隔，单位为秒 |
+
+全局默认写在 `[batch.limits]`，集群覆盖写在 `[clusters.lab.batch.limits]`。创建计划时，MCP 的 `limits` 对象或 CLI 的 `--limits '{"max_in_flight":12}'` 可逐项覆盖。预览的 `limits` 和 `limit_sources` 显示本批次的最终值与来源。单批任务总数另由 `[batch].max_tasks_per_batch` 控制，支持 1–500。
+
+修改配置后，同一连接的下一份新计划即使用新值。使用已有 `request_key` 重试会取回原计划，显式指定与原计划不同的限额会报告冲突。运行中的批次按已确认的值继续推进。
+
 ## 明确提供任务清单
 
 同一批次使用一个 cluster 和项目母目录 project_root，最多 500 个任务。每项指定已注册应用和输入卡／任务目录，或已有提交脚本；不扫描目录、不猜软件、不改写输入卡。未知软件返回需要用户模板的错误。
@@ -48,7 +61,7 @@ batch_plan 只写本地快照、历史和禁用 workflow，不上传、不提交
 
 关闭 Codex 后，集群继续处理已获得作业号的任务。本地前台批次在下次调用时继续，其余批次的后台协调器也会跳过它。重连原配置及状态目录后，调用 `batch_refresh` 查看调度器实际状态；只有 `fresh=true` 的行代表本次查到的作业。`job_sync_preview` 列出批准范围内的文件，`job_sync_start` 按冻结策略启动一次传输，`job_sync_operation` 查询进度；该次下载可独立完成并退出。
 
-需要离线补交、自动检查或自动回传时，在创建计划时显式设置 `start_monitor=true`。批次启动的协调器完成后台工作和下载后自行退出。通过 `monitor_start` 显式开启的常驻服务继续遵循其托管方式。monitor_settings 省略时沿用创建批次时的设置。已冻结的旧计划保留原启动语义，重试原 request_key 时省略 start_monitor 会沿用原值。
+默认前台推进。需要离线补交、自动检查或自动回传时，可以传入 `start_monitor=true`，也可以在配置文件的 `[batch]` 或 `[clusters.lab.batch]` 表中设置 `start_monitor = true`。批次启动的协调器完成后台工作和下载后自行退出。通过 `monitor_start` 显式开启的常驻服务继续遵循其托管方式。monitor_settings 省略时沿用创建批次时的设置。已冻结的旧计划保留原启动语义，重试原 request_key 时省略 start_monitor 会沿用原值。
 
 重复成功的 `batch_start` 返回已有记录；需要继续提交时调用 `batch_advance`。暂停使用 batch_pause；已有作业和 worker 继续。修复并检查后 batch_resume(batch_id,task_ids=["water"]) 只恢复指定任务的失败步骤；暂停时未选中的任务继续保持暂停。只有恢复整批显式暂停流程时才能省略 task_ids。新计算仍需新 run 和新授权。
 
@@ -63,12 +76,12 @@ batch_status 只读本地持久记录，不主动 SSH 查询。counts 覆盖全�
 ## CLI
 
 ```bash
-hpc-mcp --config /ABS/clusters.toml --state-dir /ABS/state batch-plan REQUEST_KEY NAME lab \
+hpc-mcp --config /ABS/config.toml --state-dir /ABS/state batch-plan REQUEST_KEY NAME lab \
   --project-root /ABS/A --tasks-file /ABS/tasks.json --no-compact
 # 用户确认返回的精确 token：
-hpc-mcp --config /ABS/clusters.toml --state-dir /ABS/state batch-start BATCH_ID TOKEN \
+hpc-mcp --config /ABS/config.toml --state-dir /ABS/state batch-start BATCH_ID TOKEN \
   --confirmation-note '用户确认整批任务、回传和自动动作范围'
-hpc-mcp --config /ABS/clusters.toml --state-dir /ABS/state batch-status BATCH_ID --include-completed
+hpc-mcp --config /ABS/config.toml --state-dir /ABS/state batch-status BATCH_ID --include-completed
 ```
 
 batch-plan 还支持 --automation-file、--limits、--monitor-settings、--[no-]start-monitor、--[no-]compact；前台推进为 batch-advance BATCH_ID，实时查询为 batch-refresh BATCH_ID。控制命令为 batch-pause、batch-resume --task-ids、batch-review。所有入口共用核心，历史在 agent 状态目录，计划请求不应包含凭据。

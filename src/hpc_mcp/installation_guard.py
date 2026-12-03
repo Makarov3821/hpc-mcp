@@ -791,11 +791,16 @@ def draining():
     return bool(_current and _current.draining())
 
 
+def default_config_name(cwd):
+    cwd = Path(cwd)
+    return 'clusters.toml' if not (cwd / 'config.toml').exists() and (cwd / 'clusters.toml').exists() else 'config.toml'
+
+
 def startup_paths(arguments, cwd=None, environment=None):
     cwd = Path(cwd or Path.cwd())
     env = environment or {os.fsencode(k): os.fsencode(v) for k, v in os.environ.items()}
     state = os.fsdecode(env.get(b'HPC_MCP_STATE', b'.hpc-mcp'))
-    config = os.fsdecode(env.get(b'HPC_MCP_CONFIG', b'clusters.toml'))
+    config = os.fsdecode(env.get(b'HPC_MCP_CONFIG', os.fsencode(default_config_name(cwd))))
     action = 'cli'
     index = 0
     while index < len(arguments):

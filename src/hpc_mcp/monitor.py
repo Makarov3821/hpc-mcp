@@ -30,6 +30,7 @@ class MonitorSettings:
     query_concurrency: int = 2
     max_jobs_per_cycle: int = 50
     max_status_commands_per_cycle: int = 20
+    max_lifecycle_submissions_per_cycle: int = 1
     max_sync_operations: int = 2
     batch_queries: bool = True
     cleanup_interval_seconds: int = 3600
@@ -40,7 +41,7 @@ class MonitorSettings:
         bounds = {'poll_interval_seconds': (5, 86400), 'retry_initial_seconds': (5, 86400),
                   'retry_max_seconds': (5, 604800), 'sync_max_attempts': (1, 100),
                   'query_concurrency': (1, 8), 'max_jobs_per_cycle': (1, 500),
-                  'max_status_commands_per_cycle': (1, 500), 'max_sync_operations': (1, 16),
+                  'max_status_commands_per_cycle': (1, 500), 'max_lifecycle_submissions_per_cycle': (1, 500), 'max_sync_operations': (1, 16),
                   'cleanup_interval_seconds': (30, 604800), 'notifications_limit': (10, 10000)}
         for name, (low, high) in bounds.items():
             value = getattr(self, name)
@@ -254,13 +255,23 @@ class MonitorService:
             db.execute('UPDATE monitor_runs SET data=? WHERE run_id=?', (json.dumps(value), run_id))
         return {'ok': True, 'monitor': value, 'notes': ['Existing sync workers continue; this does not cancel the scheduler job.']}
 
+    def resolve_settings(self, overrides, config=None, sources=None):
+        from .preferences import effective
+        if config is None:
+            config, sources = effective(self.jobs.config_path)
+        if overrides is not None and not isinstance(overrides, dict):
+            raise ValueError('monitor settings must be an object')
+        if any(key.startswith('monitor.') for key in sources):
+            return settings_from({**config['monitor'], **(overrides or {})})
+        return settings_from(overrides if overrides is not None else self.runtime().get('settings'))
+
     def start(self, settings=None, foreground=False, *, until_idle=False):
         from .installation_guard import child_lease
         with child_lease('coordinator', self.history.root, self.jobs.config_path) as lease:
             return self._start(settings, foreground, lease, until_idle)
 
     def _start(self, settings, foreground, lease, until_idle):
-        requested = settings_from(settings) if settings is not None else None
+        requested = self.resolve_settings(settings) if settings is not None else None
         with state_lock(self.history, 'monitor-control.lock'):
             current = self.runtime()
             alive = process_alive(current)
@@ -274,14 +285,14 @@ class MonitorService:
             if alive or starting:
                 if foreground:
                     raise ValueError('coordinator already running; stop it before foreground service startup')
-                if requested and asdict(requested) != current['settings']:
+                if requested and requested != settings_from(current['settings']):
                     raise ValueError('stop the coordinator before changing settings')
                 if current.get('stop_requested'):
                     raise ValueError('coordinator is stopping; retry start after it exits')
                 if not until_idle and current.get('until_idle'):
                     current = self.runtime_update(current['instance_id'], until_idle=False)
                 return {'ok': True, 'already_running': True, 'runtime': current}
-            effective = requested or settings_from(current.get('settings'))
+            effective = requested or self.resolve_settings(None)
             instance_id = 'mon_' + uuid.uuid4().hex
             value = {'instance_id': instance_id, 'state': 'starting', 'settings': asdict(effective),
                      'clusters': {name: asdict(c) for name, c in self.jobs.clusters.items()},

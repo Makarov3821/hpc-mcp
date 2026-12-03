@@ -9,6 +9,16 @@
   "parameters": {
     "type": "object",
     "properties": {
+      "g16_root": {
+        "type": "string",
+        "default": "",
+        "pattern": "(?:/[A-Za-z0-9_./-]+)?"
+      },
+      "scratch_root": {
+        "type": "string",
+        "default": "/scratch/scr",
+        "pattern": "/[A-Za-z0-9_./-]+"
+      },
       "queue": {
         "type": "string",
         "default": "Gaussian",

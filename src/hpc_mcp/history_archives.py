@@ -18,6 +18,7 @@ def archive(history, older_than_seconds=86400, limit=1000, dry_run=True):
         raise ValueError('older_than_seconds must be 0..1000000000')
     if type(limit) is not int or not 1 <= limit <= 1000 or type(dry_run) is not bool:
         raise ValueError('limit must be 1..1000 and dry_run must be boolean')
+    maximum = history.settings()['archive_bytes']
     cutoff = (datetime.now(timezone.utc) - timedelta(seconds=older_than_seconds)).isoformat()
     from .approvals import require
     from .onboarding_store import digest
@@ -30,7 +31,7 @@ def archive(history, older_than_seconds=86400, limit=1000, dry_run=True):
         for i, rid, time, kind, detail in cursor:
             raw = (json.dumps({'id': i, 'run_id': rid, 'time': time, 'kind': kind,
                                'detail': json.loads(detail)}, ensure_ascii=False) + '\n').encode()
-            if size + len(raw) > MAX_ARCHIVE_BYTES:
+            if size + len(raw) > maximum:
                 break
             ids.append(i); payloads.append(raw); size += len(raw)
         result = {'ok': True, 'dry_run': dry_run, 'count': len(ids),

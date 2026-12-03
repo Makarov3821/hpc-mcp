@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import uuid
 
+from . import preferences
 from .applications import ApplicationService
 from .history import now
 from .jobs import file_manifest
@@ -14,7 +15,7 @@ from .lifecycle import LifecycleService
 from .monitor import CoordinatorBusy, MonitorService, settings_from, state_lock
 from .onboarding_store import digest
 from .submission import build, receipt
-from .workflow import WorkflowLimits, WorkflowService
+from .workflow import WorkflowService
 
 MAX_TASKS = 500
 MAX_PLAN_BYTES = 4 * 1024 * 1024
@@ -57,14 +58,14 @@ class BatchService:
     def lock(self, batch_id):
         return state_lock(self.history, 'batch-' + self.get(batch_id)['batch_id'] + '.lock')
 
-    def normalize(self, name, cluster, project_root, tasks, automation, limits):
+    def normalize(self, name, cluster, project_root, tasks, automation, limits, policy):
         if not isinstance(name, str) or not name.strip() or len(name) > 100:
             raise ValueError('name must contain 1..100 characters')
         project = Path(project_root).expanduser().resolve()
         if not project.is_dir() or project.is_relative_to(self.history.root):
             raise ValueError('project_root must be an existing project outside state')
-        if not isinstance(tasks, list) or not 1 <= len(tasks) <= MAX_TASKS:
-            raise ValueError('tasks must contain 1..500 explicit tasks')
+        if not isinstance(tasks, list) or not 1 <= len(tasks) <= policy['max_tasks_per_batch']:
+            raise ValueError(f"tasks must contain 1..{policy['max_tasks_per_batch']} explicit tasks (batch.max_tasks_per_batch)")
         if automation is not None and not isinstance(automation, dict):
             raise ValueError('automation must be an object')
         permissions = {'auto_submit': True, 'auto_sync': True, **(automation or {})}
@@ -117,9 +118,9 @@ class BatchService:
                 raise ValueError('full batches require auto_submit=true and auto_sync=true')
             result.append(task)
         value = {'name': name, 'cluster': cluster, 'project_root': str(project),
-            'tasks': result, 'automation': permissions, 'limits': asdict(WorkflowLimits(**(limits or {})))}
-        if len(encoded(value)) > 1024 * 1024:
-            raise ValueError('batch request exceeds 1 MiB')
+            'tasks': result, 'automation': permissions, 'limits': preferences.checked_limits({**policy['limits'], **(limits or {})})}
+        if len(encoded(value)) > policy['max_request_bytes']:
+            raise ValueError(f"batch request exceeds batch.max_request_bytes={policy['max_request_bytes']}")
         return value
 
     def plan(self, request_key, name, cluster, project_root, tasks, automation=None,
@@ -128,30 +129,38 @@ class BatchService:
             raise ValueError('request_key must contain 1..200 characters')
         if (start_monitor is not None and type(start_monitor) is not bool) or type(compact) is not bool:
             raise ValueError('start_monitor/compact must be boolean')
-        request = self.normalize(name, cluster, project_root, tasks, automation, limits)
-        request.update(start_monitor=bool(start_monitor), monitor_settings=monitor_settings)
-        # An omitted coordinator configuration is pinned at first creation, not reselected on retry.
         with state_lock(self.history, 'batch-request-' + digest(request_key) + '.lock'):
             with self.history.connect() as db:
                 row = db.execute('SELECT data FROM batches WHERE request_key=?', (request_key,)).fetchone()
-            if row:
-                value = json.loads(row[0])
-                if start_monitor is None:
-                    request['start_monitor'] = value['request']['start_monitor']
+            value = json.loads(row[0]) if row else None
+            if value:
+                policy = value.get('batch_policy') or preferences.defaults()['batch']
+                policy = {**policy, 'limits': value['request']['limits'],
+                          'start_monitor': value['request']['start_monitor']}
+            else:
+                settings, sources = preferences.effective(self.jobs.config_path, cluster)
+                policy = settings['batch']
+            request = self.normalize(name, cluster, project_root, tasks, automation, limits, policy)
+            background = policy['start_monitor'] if start_monitor is None else start_monitor
+            request.update(start_monitor=background, monitor_settings=monitor_settings)
+            if value:
                 if value['request'] != request:
                     raise BatchError('batch_request_conflict', 'This request_key has different inputs or policies.')
             else:
                 self.jobs.refresh_clusters()
                 if cluster not in self.jobs.clusters:
                     raise ValueError('unknown cluster')
-                policy = settings_from(monitor_settings if monitor_settings is not None else
-                    self.monitor.runtime().get('settings'))
+                monitor_policy = self.monitor.resolve_settings(monitor_settings, settings, sources)
                 value = {'batch_id': 'b_' + uuid.uuid4().hex, 'request_key': request_key,
-                    'dispatch_mode': 'background_until_idle' if start_monitor else 'foreground',
+                    'dispatch_mode': 'background_until_idle' if background else 'foreground',
                     'request': request, 'request_token': digest(request), 'created_at': now(),
                     'stage': 'planning', 'workflow_id': 'w_' + uuid.uuid4().hex,
                     'cluster_settings': asdict(self.jobs.clusters[cluster]),
-                    'monitor_settings': asdict(policy), 'review_token': None,
+                    'limit_sources': {key: ('call' if key in (limits or {}) else
+                        sources.get(f'batch.limits.{key}', 'builtin')) for key in request['limits']},
+                    'batch_policy': policy, 'planning': {**settings['planning'], **settings['finalization']}, 'application_defaults': {app: settings['applications'].get(app, {})
+                        for app in {t['application'] for t in request['tasks'] if 'application' in t}},
+                    'validation': settings['validation'], 'monitor_settings': asdict(monitor_policy), 'review_token': None,
                     'tasks': {t['task_id']: {'run_id': 'r_' + uuid.uuid4().hex,
                         'stage': 'waiting', 'version': t.get('version')} for t in request['tasks']}}
                 with self.history.connect() as db:
@@ -191,7 +200,7 @@ class BatchService:
                         raise
                     workflow = self.workflows.plan(value['request']['name'],
                         [r['run_id'] for r in runs], limits=value['request']['limits'],
-                        _permissions_by_run=scopes, _workflow_id=value['workflow_id'])['workflow']
+                        _query_settings=value['monitor_settings'], _planning=value.get('planning'), _permissions_by_run=scopes, _workflow_id=value['workflow_id'])['workflow']
                 self.freeze(value, workflow)
             except (ValueError, OSError) as error:
                 self.save(value, stage='plan_failed', last_error=str(error)[:4000])
@@ -241,12 +250,14 @@ class BatchService:
                 self.save(value)
             self.apps.prepare(task['application'], cluster, task['input_path'],
                 value['request']['project_root'], task.get('parameters'), item['version'],
-                _run_id=item['run_id'], _batch_context=context)
+                _run_id=item['run_id'], _batch_context=context,
+                _defaults=value.get('application_defaults', {}).get(task['application'], {}),
+                _validation=value.get('validation', preferences.defaults()['validation']), _planning=value.get('planning'))
         else:
             options = {k: task[k] for k in ('input_files', 'output_exclude',
                 'input_exclude', 'max_input_bytes') if k in task}
             self.jobs.job_prepare(cluster, task['input_dir'], task['script'], task['outputs'],
-                project_root=value['request']['project_root'], template_context={'batch': context},
+                project_root=value['request']['project_root'], planning=value.get('planning'), template_context={'batch': context},
                 prepared_run_id=item['run_id'], **options)
 
     @staticmethod
@@ -282,8 +293,9 @@ class BatchService:
                 'settings': value['monitor_settings']}}
         if 'dispatch_mode' in value:
             frozen['coordinator']['dispatch_mode'] = value['dispatch_mode']
-        if len(encoded(frozen)) > MAX_PLAN_BYTES:
-            raise ValueError('batch plan exceeds 4 MiB')
+        maximum = value.get('batch_policy', {}).get('max_plan_bytes', MAX_PLAN_BYTES)
+        if len(encoded(frozen)) > maximum:
+            raise ValueError(f'batch plan exceeds batch.max_plan_bytes={maximum}')
         self.save(value, frozen_plan=frozen, review_token=digest(frozen),
             stage='awaiting_confirmation', last_error=None)
 
@@ -312,7 +324,7 @@ class BatchService:
             tasks.append(summary)
         result = {'ok': bool(value.get('frozen_plan')), 'batch_id': value['batch_id'],
             'stage': value['stage'], 'review_token': value['review_token'], 'tasks': tasks,
-            'policies': policies,
+            'policies': policies, 'limit_sources': value.get('limit_sources', {}),
             'approval': self.history.approvals.describe(), 'dispatch_mode': value.get('dispatch_mode', 'legacy'),
             'last_error': value.get('last_error'), 'coordinator': {'start': value['request']['start_monitor'],
                 'settings': value['monitor_settings']}, 'limits': value['request']['limits'],

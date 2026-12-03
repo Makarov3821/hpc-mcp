@@ -2,6 +2,7 @@
 
 from .service import ClusterService
 from .jobs import JobService
+from . import call_defaults, preferences
 from .config import Cluster, ConfigManager
 from dataclasses import asdict
 from typing import Any, Literal
@@ -9,9 +10,9 @@ from .scripts import Resources, script_generate as generate_script
 from .templates import TemplateService
 from .updates import MAX_RESPONSE_BYTES, UpdateService
 from .gaussian import GaussianService
-from .monitor import MonitorService, MonitorSettings, cleanup_from
+from .monitor import MonitorService, cleanup_from
 from .profiles import ProfileService
-from .workflow import WorkflowService, WorkflowLimits
+from .workflow import WorkflowService
 from .accounting import AccountingService
 from .tool_catalog import ADVANCED_TOOLS, DEFAULT_TOOL_PROFILE, validate_profile
 from .upgrade_metadata import MAX_METADATA_BYTES, MAX_METADATA_RESPONSE_BYTES, METADATA_PATH
@@ -27,21 +28,25 @@ DRAIN_READ_TOOLS = frozenset({
 
 def create_server(service: ClusterService, jobs: JobService, config: ConfigManager | None = None,
                   tool_profile: str | None = None, runtime_identity=None):
+    if config is not None:
+        jobs.config_path = config.path
+    profile_source = 'api' if tool_profile is not None else 'default'
+    if tool_profile is None:
+        startup, sources = preferences.effective(jobs.config_path)
+        if 'server.tool_profile' in sources:
+            tool_profile, profile_source = startup['server']['tool_profile'], 'config'
     configured_profile = tool_profile
     tool_profile = DEFAULT_TOOL_PROFILE if tool_profile is None else tool_profile
     validate_profile(tool_profile)
     from .runtime_info import RuntimeIdentity
     runtime = runtime_identity or RuntimeIdentity()
     if runtime_identity is None:
-        runtime.set_profile(configured_profile, source='api' if configured_profile else 'default')
+        runtime.set_profile(configured_profile, source=profile_source)
     if runtime.profile['effective'] != tool_profile:
         raise ValueError('runtime identity does not match the server tool profile')
     from mcp.server import MCPServer
     from mcp.types import ToolAnnotations
     hidden_tools = set(ADVANCED_TOOLS) if tool_profile == 'batch' else set()
-
-    if config is not None:
-        jobs.config_path = config.path
 
     server = MCPServer("hpc-mcp", version=runtime.protocol_version(), instructions=(
         ('Tool catalog: batch (default). Single and multiple inputs use the same batch tools. '
@@ -111,6 +116,8 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         "Preview application_remove before deleting; preserve user computation data and history."))
 
     def protect(function, read_only=False):
+        from inspect import signature
+        call_signature = signature(function) if function.__name__ in call_defaults.CALLS else None
         @wraps(function)
         def guarded(*args, **kwargs):
             from .installation_guard import GuardError, draining
@@ -123,6 +130,10 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
                 from mcp.server.mcpserver.exceptions import ToolError
                 raise ToolError('upgrade_pending: Installation maintenance blocks new work; '
                                 'finish inspection and close this client connection.')
+            if call_signature is not None:
+                bound = call_signature.bind(*args, **kwargs)
+                call_defaults.apply(function.__name__, bound.arguments, jobs.config_path)
+                return function(*bound.args, **bound.kwargs)
             return function(*args, **kwargs)
         return guarded
 
@@ -245,9 +256,9 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
     @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
                                              idempotentHint=True, openWorldHint=False))
     def local_cache_cleanup(cluster: str | None = None, project_root: str | None = None,
-            run_ids: list[str] | None = None, older_than_seconds: int = 604800,
+            run_ids: list[str] | None = None, older_than_seconds: int | None = None,
             categories: list[str] | None = None, max_input_cache_bytes: int | None = None,
-            include_failed: bool = False, limit: int = 100, offset: int = 0,
+            include_failed: bool = False, limit: int | None = None, offset: int = 0,
             dry_run: bool = True, review_token: str | None = None,
             confirmation_note: str | None = None) -> dict[str, Any]:
         """Preview/confirm bounded local cache cleanup; available in the default catalog.
@@ -266,8 +277,8 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
     @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
                                              idempotentHint=True, openWorldHint=True))
     def cluster_work_cleanup(cluster: str | None = None, project_root: str | None = None,
-            run_ids: list[str] | None = None, older_than_seconds: int = 604800,
-            include_failed: bool = False, limit: int = 100, offset: int = 0,
+            run_ids: list[str] | None = None, older_than_seconds: int | None = None,
+            include_failed: bool = False, limit: int | None = None, offset: int = 0,
             dry_run: bool = True, review_token: str | None = None,
             confirmation_note: str | None = None) -> dict[str, Any]:
         """Preview/confirm aged registered task directories inside a configured cluster work_root.
@@ -330,15 +341,16 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
     def batch_plan(request_key: str, name: str, cluster: str, project_root: str,
                    tasks: list[dict[str, Any]], automation: dict | None = None,
                    limits: dict | None = None, start_monitor: bool | None = None,
-                   monitor_settings: dict | None = None, compact: bool = True) -> dict[str, Any]:
+                   monitor_settings: dict | None = None, compact: bool | None = None) -> dict[str, Any]:
         """Default entrypoint for daily computation, including one input. Plan locally; never submit.
 
         tasks: {task_id?,application,input_path,parameters?,version?,automation?} or
         {task_id?,input_dir,script,outputs,input_files?,output_exclude?,input_exclude?,max_input_bytes?,automation?}.
-        1..500 unique inputs. Full batches require auto_submit/auto_sync=true (defaults); deletion off.
+        Use unique inputs up to settings_get(cluster).batch.max_tasks; deletion defaults off.
         Reuse request_key ONLY for identical requests/recovery. Unknown apps need a user template.
         Any preparation/output collision blocks the whole batch. compact=false returns all scripts/hashes.
-        New batches default to foreground. Set start_monitor=true for unattended work until idle.
+        Omitted limits and start_monitor use current config.toml defaults. Pass individual limits to
+        override them for this batch. Replay uses the frozen values. Foreground is the built-in default.
         """
         return batch_call(batches.plan, request_key, name, cluster, project_root, tasks,
             automation, limits, start_monitor, monitor_settings, compact)
@@ -375,8 +387,8 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
 
     @tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                              idempotentHint=True, openWorldHint=False))
-    def batch_status(batch_id: str, limit: int = 50, offset: int = 0,
-                     include_completed: bool = False) -> dict[str, Any]:
+    def batch_status(batch_id: str, limit: int | None = None, offset: int = 0,
+                     include_completed: bool | None = None) -> dict[str, Any]:
         """Read local batch counts and paginated task mapping, exceptions and pending actions.
 
         No SSH, scheduler query or writes. Defaults prioritize non-completed/failed tasks; counts
@@ -403,7 +415,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
 
     @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                              idempotentHint=False, openWorldHint=False))
-    def batch_review(batch_id: str, compact: bool = True) -> dict[str, Any]:
+    def batch_review(batch_id: str, compact: bool | None = None) -> dict[str, Any]:
         """Pause and refreeze existing snapshots after configuration change; grant no approval.
 
         Confirm the returned new token with batch_start. Add tasks or change scopes in a new batch;
@@ -428,7 +440,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
 
     @tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True,
                                              destructiveHint=False, openWorldHint=False))
-    def job_lifecycle_list(limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    def job_lifecycle_list(limit: int | None = None, offset: int = 0) -> dict[str, Any]:
         """List enrolled task lifecycles without submitting or querying the cluster."""
         return lifecycles.list(limit, offset)
 
@@ -527,12 +539,12 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         return setup_call(setup_flows.get, flow_id)
 
     @tool()
-    def setup_flow_list(limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    def setup_flow_list(limit: int | None = None, offset: int = 0) -> dict[str, Any]:
         """List setup flows separately from computation workflows and read-only probe reports."""
         return setup_call(setup_flows.list, limit, offset)
 
     @tool()
-    def setup_flow_events(flow_id: str, limit: int = 100, after_id: int = 0) -> dict[str, Any]:
+    def setup_flow_events(flow_id: str, limit: int | None = None, after_id: int = 0) -> dict[str, Any]:
         """Read paginated setup events, including interrupted allocation/cleanup diagnostics."""
         return setup_call(setup_flows.events, flow_id, limit, after_id)
 
@@ -620,7 +632,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
     @tool()
     def application_prepare(application: str, cluster: str, input_path: str, project_root: str,
                             parameters: dict | None = None, version: int | None = None,
-                            compact: bool = True) -> dict[str, Any]:
+                            compact: bool | None = None) -> dict[str, Any]:
         """Low-level prepare-only/manual entrypoint; daily calculations use batch_plan, even one input.
 
         Handler only generates; MCP owns snapshot/submit/status/sync. No source input rewrites.
@@ -648,7 +660,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         return application_call(applications.remove, application, dry_run)
 
     @tool()
-    def application_cleanup(older_than_seconds: int = 86400, dry_run: bool = True) -> dict[str, Any]:
+    def application_cleanup(older_than_seconds: int | None = None, dry_run: bool = True) -> dict[str, Any]:
         """Preview/remove aged inactive unreferenced versions and abandoned managed staging only."""
         return application_call(applications.cleanup, older_than_seconds, dry_run)
 
@@ -704,7 +716,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
 
     @tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True,
                                              destructiveHint=False, openWorldHint=False))
-    def workflow_status(workflow_id: str | None = None, limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    def workflow_status(workflow_id: str | None = None, limit: int | None = None, offset: int = 0) -> dict[str, Any]:
         """Read workflow tasks, initial/effective run IDs, authorization, reservations and errors.
 
         No network. Omit ID to list summaries, limit 1..500, offset nonnegative.
@@ -723,7 +735,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         return workflows.tick(workflow_id)
 
     @tool()
-    def job_usage(run_id: str, refresh: bool = True) -> dict[str, Any]:
+    def job_usage(run_id: str, refresh: bool | None = None) -> dict[str, Any]:
         """Query LSF bacct/Slurm sacct for one identified run and persist accounting evidence.
 
         Requested/allocated/actual resources are distinct. Missing fields null; ambiguous identities
@@ -735,7 +747,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
     @tool()
     def usage_report(cluster: str | None = None, project_root: str | None = None,
                      since: str | None = None, until: str | None = None,
-                     limit: int = 500, offset: int = 0) -> dict[str, Any]:
+                     limit: int | None = None, offset: int = 0) -> dict[str, Any]:
         """Summarize cached usage for registered runs by cluster/project/task creation period.
 
         since/until timezone-aware ISO timestamps. limit 1..5000, offset nonnegative. Page-local sums
@@ -745,9 +757,9 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
 
     @tool()
     def cluster_probe(ssh_host: str, scheduler: str | None = None, work_root: str | None = None,
-                      paths: list[str] | None = None, module_avail: bool = True,
-                      max_module_bytes: int = 32768, timeout: int = 30,
-                      cluster: str | None = None, queue_details: bool = False) -> dict[str, Any]:
+                      paths: list[str] | None = None, module_avail: bool | None = None,
+                      max_module_bytes: int | None = None, timeout: int | None = None,
+                      cluster: str | None = None, queue_details: bool | None = None) -> dict[str, Any]:
         """Persist a read-only onboarding report before configuring a cluster.
 
         SSH alias only is sufficient. Detect visible LSF/Slurm commands; ambiguous cases need user choice.
@@ -776,7 +788,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
 
     @tool()
     def profile_list(cluster: str | None = None, application: str | None = None,
-                     limit: int = 50, offset: int = 0, compact: bool = True) -> dict[str, Any]:
+                     limit: int | None = None, offset: int = 0, compact: bool | None = None) -> dict[str, Any]:
         """Read legacy profile summaries for migration; these do not authorize execution.
 
         limit 1..500, offset >=0. compact=false returns full records; profile_get reads one in detail.
@@ -827,7 +839,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         return monitor.stop()
 
     @tool()
-    def monitor_status(limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    def monitor_status(limit: int | None = None, offset: int = 0) -> dict[str, Any]:
         """Read coordinator liveness, heartbeat, persisted task policies/errors and log path.
 
         No remote queries or restart. limit 1..500, offset >=0. Interrupted processes need an explicit
@@ -837,7 +849,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
 
     @tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True,
                                              destructiveHint=False, openWorldHint=False))
-    def monitor_notifications(after_id: int = 0, limit: int = 50) -> dict[str, Any]:
+    def monitor_notifications(after_id: int = 0, limit: int | None = None) -> dict[str, Any]:
         """Read local completion/retry/attention events for agents to present; no external messages.
 
         Persist next_after_id as cursor. Bounded retained events; cursor_gap signals older events
@@ -879,8 +891,8 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         return report(transaction_dir, runtime, jobs.history.root, jobs.config_path)
 
     @tool()
-    def update_check(force: bool = False, max_age_seconds: int = 86400,
-                     timeout: int = 10) -> dict[str, Any]:
+    def update_check(force: bool = False, max_age_seconds: int | None = None,
+                     timeout: int | None = None) -> dict[str, Any]:
         """Check official upstream once at session start and tell the user if an update exists.
 
         HTTPS GitHub check, cached for max_age_seconds (0..604800); timeout 1..60 per request.
@@ -892,11 +904,11 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         return updates.check(force, max_age_seconds, timeout)
 
     @tool()
-    def update_plan(force: bool = False, max_age_seconds: int = 86400,
-                    timeout: int = 10,
+    def update_plan(force: bool = False, max_age_seconds: int | None = None,
+                    timeout: int | None = None,
                     selected_tool_profile: Literal['batch', 'advanced'] | None = None,
                     save_plan: bool = False,
-                    verification: Literal['quick', 'full'] = 'quick') -> dict[str, Any]:
+                    verification: Literal['quick', 'full'] | None = None) -> dict[str, Any]:
         """Preview a pinned upgrade; optionally save a private standalone execution plan.
 
         Prefer execution_plan.available and save_plan=true, then run hpc_mcp.upgrade
@@ -938,14 +950,23 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
     def settings_get(cluster: str | None = None) -> dict[str, Any]:
         """Discover every cluster setting and server startup path.
 
-        Without cluster, returns a complete default settings template; otherwise returns
-        the effective cluster settings. Startup paths require restarting the server to change.
+        Reports effective user defaults, file overrides and config_path. Pass cluster to include
+        cluster overrides. Edits apply to new operations. Existing plans keep their frozen values.
         """
         jobs.refresh_clusters()
         settings = asdict(service._cluster(cluster)) if cluster else asdict(
             Cluster("example", "ssh-alias", "lsf", "/shared/jobs"))
         settings.pop("name")
-        return {"ok": True, "settings": settings, "state_dir": str(jobs.history.root),
+        policy, sources = preferences.effective(jobs.config_path, cluster)
+        if cluster and 'probe.timeout' not in sources:
+            policy['probe']['timeout'] = settings['command_timeout']
+            sources['probe.timeout'] = f'clusters.{cluster}.command_timeout'
+        runner = applications.runner.describe()
+        policy['runner'] = {k: runner['settings'][k] for k in policy['runner']}
+        policy['monitor'] = asdict(monitor.resolve_settings(None, policy, sources))
+        return {"ok": True, "defaults": policy, "sources": sources,
+                "config_path": str(jobs.config_path) if jobs.config_path else None,
+                "settings": settings, "state_dir": str(jobs.history.root),
                 "version": runtime.describe(),
                 "installation_maintenance": {
                     "status_tool": "installation_status",
@@ -957,8 +978,8 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
                     "executor_implemented": True, "executor_module": "hpc_mcp.upgrade",
                     "durable_recovery_protocol": 2, "automatic_task_state_restore": False},
                 'approval': jobs.history.approvals.describe(),
-                'history': {'telemetry_events_per_run': 1000, 'event_page_default': 100,
-                            'archive_max_events': 1000, 'archive_max_bytes': 16 * 1024 ** 2},
+                'history': {'telemetry_events_per_run': policy['history']['telemetry_events_per_run'], 'event_page_default': policy['display']['event_page_size'],
+                            'archive_max_events': 1000, 'archive_max_bytes': policy['history']['archive_bytes']},
                 "tool_catalog": {"profile": tool_profile, "default_calculation_route": "batch",
                     "configured_profile": runtime.profile['configured'],
                     "profile_source": runtime.profile['source'],
@@ -966,28 +987,29 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
                     "hidden_tools": sorted(hidden_tools),
                     "advanced_startup_option": ["serve", "--tool-profile", "advanced"],
                     "restart_required_to_change": True, "cli_commands_preserved": True},
-                "monitor": {"settings": asdict(MonitorSettings()),
+                "monitor": {"settings": policy["monitor"],
                     "watch_defaults": {"auto_sync": True, "sync_options": None,
                         "cleanup_policy": cleanup_from(None), "reset": False},
                     "enabled_by_default": False, "runtime_settings": monitor.runtime().get("settings")},
-                "handler_runner": applications.runner.describe(),
+                "handler_runner": runner,
                 "lifecycle": {"enabled_by_default": False,
                     "start": "job_lifecycle_start", "status": "job_lifecycle_get",
                     "resume": "job_lifecycle_resume", "coordinator": "monitor_start",
-                    "max_submissions_per_cycle": 1,
+                    "max_submissions_per_cycle": policy["monitor"]["max_lifecycle_submissions_per_cycle"],
                     "max_steps_per_cycle": "monitor.max_jobs_per_cycle",
-                    "validation_log_limit_bytes": 2097152,
+                    "validation_log_limit_bytes": policy["validation"]["max_log_bytes"],
                     "cleanup_requires": "scheduler succeeded, application passed, verified outputs and released retention"},
                 "batch": {"entrypoints": ["batch_plan", "batch_start", "batch_advance", "batch_status", "batch_refresh"],
                     "default_submission_route": "batch", "single_task_uses_batch": True,
                     "controls": ["batch_pause", "batch_resume", "batch_review"],
-                    "max_tasks": 500, "max_request_bytes": 1048576, "max_plan_bytes": 4194304,
-                    "auto_submit": True, "auto_sync": True, "start_monitor": False,
-                    "cleanup_enabled_by_default": False, "status_detail_limit": 50,
+                    "limits": policy["batch"]["limits"], "max_tasks": policy["batch"]["max_tasks_per_batch"],
+                    "max_request_bytes": policy["batch"]["max_request_bytes"], "max_plan_bytes": policy["batch"]["max_plan_bytes"],
+                    "auto_submit": True, "auto_sync": True, "start_monitor": policy["batch"]["start_monitor"],
+                    "cleanup_enabled_by_default": False, "status_detail_limit": policy["display"]["page_size"],
                     "explicit_inputs_only": True, "unknown_application_requires_template": True},
                 "maintenance": {"tools": ["local_cache_cleanup", "cluster_work_cleanup"],
-                    "dry_run": True, "older_than_seconds": 604800, "limit": 100,
-                    "max_limit": 500, "plan_ttl_seconds": 3600, "max_plan_bytes": 4194304,
+                    "dry_run": True, "older_than_seconds": policy["maintenance"]["older_than_seconds"], "limit": policy["maintenance"]["page_size"],
+                    "max_limit": 500, "plan_ttl_seconds": policy["maintenance"]["plan_ttl_seconds"], "max_plan_bytes": policy["maintenance"]["plan_bytes"],
                     "local_categories": ["input_cache", "sync_cache", "sync_history", "old_outputs"],
                     "optional_categories": ["snapshot"], "include_failed": False,
                     "preserves": ["latest_outputs", "project_inputs", "history", "pending_installation"],
@@ -998,7 +1020,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
                     "remote_metadata": "work_root/.hpc-mcp-registry", "expires_automatically": False,
                     "sync_releases_hold": False, "requires_all_holders_released": True,
                     "automatic_release_requires_approved_rule": True,
-                    "release_plan_ttl_seconds": 3600, "max_runs": 500,
+                    "release_plan_ttl_seconds": policy["retention"]["plan_ttl_seconds"], "max_runs": policy["retention"]["max_run_ids"],
                     "remote_requires": ["python3", "sqlite3 stdlib", "fcntl stdlib"],
                     "node_conflict_blocks_cleanup": True},
                 "finalization": {"strategies": ["manual", "after_verified_sync", "after_consumers_complete"],
@@ -1007,15 +1029,15 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
                     "optional_outputs": "explicit patterns already covered by sync selection",
                     "allow_unverified_application": False, "legacy_tasks_auto_migrated": False,
                     "execution": "opted-in coordinator or retention_finalize", "deletion_authorized": False},
-                "script_resources": asdict(Resources()),
+                "script_resources": policy["scripts"]["resources"],
                 "script_execution": {"launcher": {"kind": "srun", "arguments": []},
                     "container": {"runtime": "apptainer", "image": "/remote/trusted.sif", "binds": [], "gpu": None},
                     "scratch": {"root": "/remote/scratch", "environment_variable": "TMPDIR", "cleanup": True},
                     "remote_dependencies": []},
-                "script_inspection": {"max_bytes": 262144, "max_bytes_limit": 1048576,
+                "script_inspection": {"max_bytes": policy["inspection"]["script_bytes"], "max_bytes_limit": 1048576,
                                       "cluster": None, "requires_review": True},
-                "onboarding": {"module_avail": True, "max_module_bytes": 32768,
-                    "timeout": 30, "paths_limit": 64, "queue_details": False,
+                "onboarding": {"module_avail": policy["probe"]["module_avail"], "max_module_bytes": policy["probe"]["max_module_bytes"],
+                    "timeout": policy["probe"]["timeout"], "paths_limit": policy["probe"]["max_paths"], "queue_details": policy["probe"]["queue_details"],
                     "software_discovery": "module avail only; other settings from user scripts",
                     "configuration_files": str(jobs.history.root / 'profiles' / '<profile_id>.json'),
                     "compact_responses": True,
@@ -1024,12 +1046,12 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
                     "workspace_cleanup": "setup_flow_confirm or abandon, then setup_flow_cleanup preview/apply",
                     "setup_business_steps": {"cluster_setup": ["cluster_inputs", "cluster_probe", "confirm"],
                         "application_adaptation": ["application_source", "application_install", "application_review_request", "application_review_submit", "confirm"]},
-                    "max_probe_age_seconds": {"default": 3600, "minimum": 30, "maximum": 86400},
+                    "max_probe_age_seconds": {"default": policy["probe"]["max_probe_age_seconds"], "minimum": 30, "maximum": 86400},
                     "application_tool_refresh": "restart", "legacy_profiles": "migration/read only"},
-                "workflow": {"limits": asdict(WorkflowLimits()), "enabled_by_default": False,
+                "workflow": {"limits": policy["batch"]["limits"], "enabled_by_default": False,
                     "conditions": ["scheduler_succeeded", "application_succeeded", "files_ready"],
                     "application_success_supported": ["gaussian"], "arrays": False, "packing": False},
-                "accounting": {"refresh": True, "limit": 500, "offset": 0,
+                "accounting": {"refresh": policy["accounting"]["refresh"], "limit": policy["accounting"]["page_size"], "offset": 0,
                     "time_filter": "timezone-aware task creation timestamps", "missing_value": None},
                 "setup_steps": [],
                 "setup_step_examples": {"source": {"kind": "source", "path": "/remote/init.sh"},
@@ -1043,8 +1065,8 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
                     "memory_scopes": ["job", "per_node", "per_cpu", "lsf_reservation"]},
                 "template_parameter_types": ["string", "integer", "boolean"],
                 "updates": {"cached_check": updates.cached(), "check_tool": "update_check",
-                            "plan_tool": "update_plan", "max_age_seconds": 86400,
-                            "timeout": 10, "force": False,
+                            "plan_tool": "update_plan", "max_age_seconds": policy["updates"]["max_age_seconds"],
+                            "timeout": policy["updates"]["timeout"], "force": False,
                             "max_response_bytes": MAX_RESPONSE_BYTES,
                             "query_strategy": "lightweight_ref_and_nonfirst_page_comparison",
                             "error_fields": ["error_code", "message", "retryable",
@@ -1052,7 +1074,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
                                              "retry_after_seconds", "max_response_bytes"],
                             "version_tool": "server_version",
                             "plan_options": {"selected_tool_profile": None, "save_plan": False,
-                                             "verification": "quick", "verification_modes": ['quick', 'full'],
+                                             "verification": policy["updates"]["verification"], "verification_modes": ['quick', 'full'],
                                              "tool_profiles": ['batch', 'advanced'],
                                              "changes_client_configuration": False},
                             "executor": {"module": "hpc_mcp.upgrade",
@@ -1073,7 +1095,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
 
     @tool()
     def script_inspect(script_path: str, cluster: str | None = None,
-                       max_bytes: int = 262144) -> dict[str, Any]:
+                       max_bytes: int | None = None) -> dict[str, Any]:
         """Persist read-only Bash/sh or Python AST analysis with SHA and line evidence.
 
         Local regular UTF-8 file by default; cluster selects a remote absolute file read over SSH.
@@ -1092,11 +1114,11 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         edit, scan directories or submit. Review path/resource uncertainty before prepare.
         """
         from .gaussian import gaussian_inspect as inspect_card
-        return inspect_card(input_file)
+        return inspect_card(input_file, preferences.effective(jobs.config_path)[0]["inspection"]["gaussian_card_bytes"])
 
     @tool()
     def gaussian_result(run_id: str, log_path: str | None = None,
-                        max_bytes: int = 1048576) -> dict[str, Any]:
+                        max_bytes: int | None = None) -> dict[str, Any]:
         """Assess a completed downloaded Gaussian log separately from scheduler state.
 
         Relative log_path defaults to prepared Gaussian stdout or stdout.log. Only latest
@@ -1134,7 +1156,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
 
     @tool()
     def job_storage_cleanup(run_id: str, categories: list[str] | None = None,
-                            older_than_seconds: int = 86400, dry_run: bool = True) -> dict[str, Any]:
+                            older_than_seconds: int | None = None, dry_run: bool = True) -> dict[str, Any]:
         """Preview/delete terminal fully synced run storage, preserving history and latest results.
 
         categories: snapshot, sync_history (default), old_outputs. Age nonnegative.
@@ -1144,8 +1166,8 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         return job_call(jobs.job_storage_cleanup, run_id, categories, older_than_seconds, dry_run)
 
     @tool()
-    def input_cache_cleanup(older_than_seconds: int = 86400,
-                            max_cache_bytes: int = 10737418240, dry_run: bool = True) -> dict[str, Any]:
+    def input_cache_cleanup(older_than_seconds: int | None = None,
+                            max_cache_bytes: int | None = None, dry_run: bool = True) -> dict[str, Any]:
         """Preview/delete oldest shared input-cache blobs by age or capacity (nonnegative).
 
         Independent snapshots remain intact. Cache use is opt-in via cluster input_cache.
@@ -1175,12 +1197,12 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         Slurm memory_scope: job (single node)/per_node/per_cpu; LSF: lsf_reservation (scope is site-dependent).
         init_scripts are trusted remote absolute paths. Commands/values are shell-quoted.
         """
-        return generate_script(scheduler, spec)
+        return generate_script(scheduler, spec, jobs.config_path)
 
     @tool()
     def job_prepare_generated(cluster: str, input_dir: str, spec: dict, outputs: list[str],
                               project_root: str | None = None, input_files: list[str] | None = None,
-                              script_name: str = "hpc-mcp-job.sh", output_exclude: list[str] | None = None,
+                              script_name: str | None = None, output_exclude: list[str] | None = None,
                               input_exclude: list[str] | None = None,
                               max_input_bytes: int | None = None) -> dict[str, Any]:
         """Generate and snapshot a script without writing to the original input directory.
@@ -1205,7 +1227,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         return templates.template_import(name, definition)
 
     @tool()
-    def template_list(limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    def template_list(limit: int | None = None, offset: int = 0) -> dict[str, Any]:
         """List the latest version of saved templates with pagination."""
         return templates.template_list(limit, offset)
 
@@ -1324,26 +1346,26 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
 
     @tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True,
                                              destructiveHint=False, openWorldHint=False))
-    def job_list(cluster: str | None = None, limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    def job_list(cluster: str | None = None, limit: int | None = None, offset: int = 0) -> dict[str, Any]:
         """Read persistent local execution history with pagination."""
         return jobs.job_list(cluster, limit, offset)
 
     @tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True,
                                              destructiveHint=False, openWorldHint=False))
-    def job_get(run_id: str, events_after_id: int = 0, event_limit: int = 100) -> dict[str, Any]:
+    def job_get(run_id: str, events_after_id: int = 0, event_limit: int | None = None) -> dict[str, Any]:
         """Read a saved plan, file manifests and execution events without querying the cluster."""
         return jobs.job_get(run_id, events_after_id, event_limit)
 
     @tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                             idempotentHint=True, openWorldHint=False))
-    def history_events(run_id: str, after_id: int = 0, limit: int = 100) -> dict[str, Any]:
+    def history_events(run_id: str, after_id: int = 0, limit: int | None = None) -> dict[str, Any]:
         """Read indexed event pages. Polling telemetry retains the latest 1000 entries per run."""
         return jobs.history.event_page(run_id, after_id, limit)
 
     @tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                             idempotentHint=True, openWorldHint=False))
     def history_event_detail(run_id: str, event_id: int, offset: int = 0,
-                             limit: int = 16384) -> dict[str, Any]:
+                             limit: int | None = None) -> dict[str, Any]:
         """Read a large event's original JSON text in bounded character chunks; concatenate text.
 
         Event pages replace details larger than 64 KiB with size/hash metadata. Archives retain originals.
@@ -1352,7 +1374,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
 
     @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
                                             idempotentHint=False, openWorldHint=False))
-    def history_archive(older_than_seconds: int = 86400, limit: int = 1000,
+    def history_archive(older_than_seconds: int | None = None, limit: int | None = None,
                         dry_run: bool = True) -> dict[str, Any]:
         """Preview explicit event archival. Apply writes durable gzip evidence before removing rows.
 
@@ -1363,7 +1385,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
 
     @tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                             idempotentHint=True, openWorldHint=False))
-    def history_archives(limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    def history_archives(limit: int | None = None, offset: int = 0) -> dict[str, Any]:
         """List archived event paths, row ranges and SHA-256 checksums."""
         return jobs.history.archives(limit, offset)
 
@@ -1378,7 +1400,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         return jobs.job_recover(run_id)
 
     @tool()
-    def job_logs(run_id: str, stream: str = "stdout", lines: int = 100) -> dict[str, Any]:
+    def job_logs(run_id: str, stream: str | None = None, lines: int | None = None) -> dict[str, Any]:
         """Read the last 1..1000 lines of the run's stdout or stderr log."""
         return jobs.job_logs(run_id, stream, lines)
 
@@ -1393,7 +1415,7 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         return jobs.job_cancel(run_id)
 
     @tool()
-    def job_cache_cleanup(run_id: str, older_than_seconds: int = 86400,
+    def job_cache_cleanup(run_id: str, older_than_seconds: int | None = None,
                           dry_run: bool = True) -> dict[str, Any]:
         """Preview/delete inactive sync attempts for a run, under its operation lock.
 
@@ -1444,7 +1466,9 @@ def create_server(service: ClusterService, jobs: JobService, config: ConfigManag
         model = parameter_type(record['manifest']['parameters'])
         bound_versions = dict(applications.read_index()[app].get('bindings', {}))
         def prepare(cluster: str, input_path: str, project_root: str,
-                    parameters=None, compact: bool = True) -> dict[str, Any]:
+                    parameters=None, compact: bool | None = None) -> dict[str, Any]:
+            if compact is None:
+                compact = preferences.effective(jobs.config_path, cluster)[0]['display']['compact']
             values = parameters.model_dump(exclude_none=True, exclude_unset=True) if parameters is not None else None
             return application_prepare(app, cluster, input_path, project_root, values, bound_versions.get(cluster, record["version"]), compact)
         prepare.__annotations__['parameters'] = model | None

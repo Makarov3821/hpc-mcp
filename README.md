@@ -2,7 +2,7 @@
 
 项目仓库：[Makarov3821/hpc-mcp](https://github.com/Makarov3821/hpc-mcp)。
 
-当前版本 **0.1.1**，更新与迁移说明见 [变更记录](CHANGELOG.md)。旧安装保留原配置和整个状态目录，首次迁移按第 7 节执行。
+当前版本 **0.1.2**，更新与迁移说明见 [变更记录](CHANGELOG.md)。旧安装保留原配置和整个状态目录，首次迁移按第 7 节执行。
 
 这是供 Codex、OpenCode 等 agent 使用的本地 stdio MCP 服务。通过用户已有的 SSH 配置管理 LSF／Slurm 集群：环境检查、队列查询、普通批处理作业提交、历史、状态、日志、取消和结果同步。
 
@@ -27,7 +27,7 @@ OpenCode 数据目录与注册配置所在目录是两个位置，按客户端�
 ```text
 <agent 数据目录>/hpc-mcp/
 ├── repo/                 # Git checkout；专用虚拟环境为 repo/.venv/
-├── clusters.toml         # 集群连接配置
+├── config.toml           # 集群连接及用户默认值
 └── state/                # 历史、输入快照、监控记录
     ├── handler-runner.json # 可选执行器配置；默认 isolated
     ├── onboarding/      # 接入／适配流程的受管工作区
@@ -80,7 +80,7 @@ git clone https://github.com/Makarov3821/hpc-mcp.git "$HPC_MCP_HOME/repo"
 cd -- "$HPC_MCP_HOME/repo"
 python3 -m venv .venv
 .venv/bin/python -m pip install -c requirements-mcp.lock -e '.[mcp]'
-export HPC_MCP_CONFIG="$HPC_MCP_HOME/clusters.toml"
+export HPC_MCP_CONFIG="$HPC_MCP_HOME/config.toml"
 export HPC_MCP_STATE="$HPC_MCP_HOME/state"
 .venv/bin/hpc-mcp --config "$HPC_MCP_CONFIG" --state-dir "$HPC_MCP_STATE" --help
 .venv/bin/hpc-mcp --state-dir "$HPC_MCP_STATE" handler-runner-status
@@ -94,7 +94,7 @@ HTTPS clone 不需要 GitHub SSH 身份。已经配置 GitHub SSH 的用户也�
 
 后文 `/ABS/HPC_MCP` 代表上述安装根目录的**实际绝对路径**；`/ABS/A` 为项目根目录，YOUR_SSH_ALIAS 为用户的集群别名。TOML／JSON 注册片段中的路径须替换成实际值，不依赖 shell 变量、`~` 展开或当前工作目录。
 
-注册和后续 CLI 操作始终指定同一套绝对 `--config`、`--state-dir`。程序未传参数且未设置环境变量时仍回退到当前目录的 clusters.toml／.hpc-mcp；这是底层 CLI 行为，**安装 agent 不应使用这个回退**。上述 export 只影响当前 shell，客户端注册应显式写入路径。
+注册和后续 CLI 操作始终指定同一套绝对 `--config`、`--state-dir`。没有显式路径时优先读取环境变量 `HPC_MCP_CONFIG`，其次读取当前目录的 `config.toml`。目录中只有旧 `clusters.toml` 时继续读取旧文件。状态目录仍默认使用 `.hpc-mcp`。上述 export 只影响当前 shell，客户端注册应显式写入路径。
 
 发行包、CLI 命令和注册名为 `hpc-mcp`，Python 模块名为 `hpc_mcp`。
 
@@ -106,6 +106,43 @@ HTTPS clone 不需要 GitHub SSH 身份。已经配置 GitHub SSH 的用户也�
 2. 新接入使用 setup_flow_create(kind="cluster_setup") → setup_flow_step(cluster_inputs/cluster_probe) → 展示计划 → 用户确认 setup_flow_confirm；常用队列、核数和软件环境从用户脚本进入应用配置，不推断执行方式。独立 cluster_configure/config-set 保留为显式手动设置入口。
 3. 配置保存后调用 cluster_registry_probe，建立共享保留登记并核对实际登录节点。相同 work_root 路径的配置会提示核对；共享 workspace_id 出现不同节点时停止清理，第二节点的提交也会在上传前阻止。新任务默认保留；批次可一次批准正常收尾后的自动释放规则，否则阶段结束后确认 retention_release，再独立清理。详见 [跨 agent 保留登记](docs/RETENTION.md)。
 4. 用户提供提交脚本或 qg16／qvasp 源码，进入下面的标准应用注册流程。登录检查不表示计算节点软件已验证。
+
+### 修改默认值与生效时间
+
+把偏好写入 MCP 与 CLI 共用的 `config.toml`。已有安装若显式指定了 `clusters.toml`，直接编辑那份文件即可。可复制[最小示例](config.example.toml)，或用 `hpc-mcp config-template > defaults.reference.toml` 导出完整模板供对照。
+
+例如，在已有的 `lab` 集群配置下添加这一节，日后每个新批次都会使用这些值。
+
+```toml
+[clusters.lab.batch.limits]
+submissions_per_minute = 20
+max_submissions_per_tick = 20
+max_in_flight = 88
+poll_interval_seconds = 30
+```
+
+多个集群共享的值写在 `[batch.limits]`。每个字段依次取本次显式参数、集群设置、全局设置、内置值。检查实际读取的文件和有效值可用 `hpc-mcp --config "$HPC_MCP_CONFIG" config-check --cluster lab`，在 Codex 中可调用 `settings_get(cluster="lab")`。
+
+| 修改内容 | 何时生效 |
+|---|---|
+| 批次限额、任务数上限、应用参数、脚本资源与验证预算 | 保存文件后，同一 MCP 连接创建的新计划即采用新值。相同 `request_key` 恢复首次冻结的计划。 |
+| 查询、分页、清理等调用默认值 | 下次调用省略对应参数时生效。 |
+| 后台协调器参数 | 下次启动协调器时使用。已有实例继续按启动时的参数工作。 |
+| MCP 工具模式及启动路径 | 重新启动 MCP 服务后生效。 |
+
+完整模板还列出下列设置，可以只复制需要调整的字段。
+
+| 相关操作 | 配置段 |
+|---|---|
+| 提交、生成脚本、选择队列和节点、限制计划大小 | `batch`、`applications`、`scripts`、`planning` |
+| 监控、连接集群、传输与回传 | `monitor`、`probe`、`ssh`、`sync`，以及已有的 `clusters.<名称>` 连接和传输字段 |
+| 插件执行预算、脚本检查、结果日志验证 | `runner`、`setup`、`inspection`、`validation` |
+| 释放结果、清理、历史、用量及显示 | `finalization`、`retention`、`maintenance`、`history`、`accounting`、`display` |
+| MCP 工具模式、检查更新及执行升级 | `server`、`updates`、`upgrade` |
+
+`server`、`runner`、`setup`、`inspection`、`history`、`accounting`、`display`、`updates`、`upgrade` 只接受全局设置。按集群覆盖的字段用于有对应集群的操作，跨集群的独立 workflow 使用全局提交默认值。
+
+应用默认值可写在 `[clusters.lab.applications.vasp.parameters]` 等表内，字段由安装并激活的插件版本决定。示例插件提供 Gaussian 安装和临时目录、VASP 的 MPI 初始化脚本、HDF5 库目录和队列分支等站点参数。已有安装需注册并启用新版插件才能使用新增字段。
 
 ### 用户脚本 → 应用插件 → 固定执行
 
@@ -127,15 +164,15 @@ agent 首次改造用户源码：普通 LSF／Slurm 脚本作为生成目标，�
 [Gaussian](examples/applications/gaussian/) 与 [VASP](examples/applications/vasp/) 是仓库原脚本的迁移样例，**不会自动安装**。先复制到 agent 数据目录，按用户脚本修改 manifest 中 clusters、队列和路径，再独立审阅、用户确认。还有普通 [LSF](examples/applications/hello_lsf/)／[Slurm](examples/applications/hello_slurm/) 模板样例。
 
 ```bash
-/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/clusters.toml \
+/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/config.toml \
   --state-dir /ABS/HPC_MCP/state setup-flow-create application_adaptation \
   --request-key gaussian-lab-001 --label gaussian
 # 使用返回的 workspace 和最新 revision；source-request.json 指定原脚本路径。
-/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/clusters.toml \
+/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/config.toml \
   --state-dir /ABS/HPC_MCP/state setup-flow-step FLOW_ID --revision REVISION \
   --action application_source --payload-file /ABS/WORKSPACE/source-request.json
 # 后续安装与审阅按流程指南执行；通过且用户确认后：
-/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/clusters.toml \
+/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/config.toml \
   --state-dir /ABS/HPC_MCP/state setup-flow-confirm FLOW_ID CONFIRMATION_TOKEN \
   --revision REVISION --note '用户确认了精确版本与适用集群'
 ```
@@ -145,20 +182,20 @@ agent 首次改造用户源码：普通 LSF／Slurm 脚本作为生成目标，�
 CLI 探测示例（`--queue-details` 可选择附加原始队列限制信息）：
 
 ```bash
-/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/clusters.toml \
+/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/config.toml \
   --state-dir /ABS/HPC_MCP/state cluster-probe YOUR_SSH_ALIAS
 ```
 
 探测、脚本报告和任务历史保存在同一 agent 状态目录；应用插件与注册证据按版本保存。旧 profile_get/list 仅用于迁移时读取。应用插件样例中的路径、队列和资源必须按用户脚本调整。验证只覆盖记录的具体版本、参数和布局；改变参数不继承验证，集群设置变化会拒绝准备，须显式审阅并重新激活／验证。远程软件内容变化无法通过本地读取自动发现，站点变更后应显式重新验证。
 
-已有 `clusters.toml` 时先读取。下面是用户明确要求直接手动设置时的兼容 CLI；新接入优先使用 setup_flow，不用这些命令跳过受管确认：
+已有安装继续使用注册时指定的配置文件路径。下面是用户明确要求直接手动设置时的兼容 CLI；新接入优先使用 setup_flow，不用这些命令跳过受管确认：
 
 ```bash
-/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --state-dir /ABS/HPC_MCP/state --config /ABS/HPC_MCP/clusters.toml config-set lab \
+/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --state-dir /ABS/HPC_MCP/state --config /ABS/HPC_MCP/config.toml config-set lab \
   '{"ssh_host":"YOUR_SSH_ALIAS","scheduler":"lsf","work_root":"/shared/home/user/jobs","output_mode":"all"}'
-/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --state-dir /ABS/HPC_MCP/state --config /ABS/HPC_MCP/clusters.toml config-get lab
-/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --state-dir /ABS/HPC_MCP/state --config /ABS/HPC_MCP/clusters.toml check lab
-/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --state-dir /ABS/HPC_MCP/state --config /ABS/HPC_MCP/clusters.toml info lab
+/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --state-dir /ABS/HPC_MCP/state --config /ABS/HPC_MCP/config.toml config-get lab
+/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --state-dir /ABS/HPC_MCP/state --config /ABS/HPC_MCP/config.toml check lab
+/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --state-dir /ABS/HPC_MCP/state --config /ABS/HPC_MCP/config.toml info lab
 ```
 
 Slurm 使用 `"scheduler":"slurm"`。命令只在登录环境初始化后可用时，设置 `init_scripts` 为远程初始化文件的绝对路径。该文件会被执行，不能放入作业提交等副作用。
@@ -177,7 +214,7 @@ Slurm 使用 `"scheduler":"slurm"`。命令只在登录环境初始化后可用�
 
 ```bash
 codex mcp add hpc-mcp -- /ABS/HPC_MCP/repo/.venv/bin/hpc-mcp \
-  --config /ABS/HPC_MCP/clusters.toml --state-dir /ABS/HPC_MCP/state serve
+  --config /ABS/HPC_MCP/config.toml --state-dir /ABS/HPC_MCP/state serve
 codex mcp list
 ```
 
@@ -186,7 +223,7 @@ codex mcp list
 ```toml
 [mcp_servers.hpc-mcp]
 command = "/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp"
-args = ["--config", "/ABS/HPC_MCP/clusters.toml", "--state-dir", "/ABS/HPC_MCP/state", "serve"]
+args = ["--config", "/ABS/HPC_MCP/config.toml", "--state-dir", "/ABS/HPC_MCP/state", "serve"]
 startup_timeout_sec = 20
 tool_timeout_sec = 1200
 ```
@@ -203,7 +240,7 @@ tool_timeout_sec = 1200
   "mcp": {
     "hpc-mcp": {
       "type": "local",
-      "command": ["/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp", "--config", "/ABS/HPC_MCP/clusters.toml", "--state-dir", "/ABS/HPC_MCP/state", "serve"],
+      "command": ["/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp", "--config", "/ABS/HPC_MCP/config.toml", "--state-dir", "/ABS/HPC_MCP/state", "serve"],
       "enabled": true,
       "timeout": 20000
     }
@@ -223,7 +260,7 @@ OpenCode 的 `timeout` 是工具发现超时（毫秒）；长耗时调用的执
 
 仅在用户明确需要手动操作或高级依赖时，使用 CLI，或将服务启动参数改为 `serve --tool-profile advanced` 并重启 MCP；该模式恢复完整工具集，仍执行原有授权检查。模式在启动时固定，agent 不应为了绕过失败自动切换。升级后旧客户端的工具缓存需要重启刷新；已有 run 直接恢复，不重新提交。
 
-**日常计算默认使用 batch，单个输入也一样。** agent 生成输入卡后，同一请求、集群与项目的输入放入同一个 tasks 列表，一次 batch_plan；核对整批脚本／输入哈希、回传与自动动作，用户确认一个 token 后 batch_start。MCP 内部逐项准备、授权和登记，默认在当前会话推进一轮，以每项 job_id 确认提交；剩余任务由 batch_advance 继续。关闭客户端后集群继续计算。重连时用 batch_refresh 查调度器，job_sync_preview／job_sync_start 取回结果；只有创建批次时显式 start_monitor=true 才启用后台托管。批次按需启动的协调器完成后台任务后自行退出。同一批次可以包含多张输入卡。每项仍有独立 run 和远程目录；准备失败或输出冲突阻止整批提交，重复请求不会重交。完整参数、定向恢复和 CLI 见 [批量计算](docs/BATCH.md)。低层工具用于用户明确要求的手动操作、仅准备、已有 run 恢复或高级依赖流程；已有 run 不重新准备成新批次。
+**日常计算默认使用 batch，单个输入也一样。** agent 生成输入卡后，同一请求、集群与项目的输入放入同一个 tasks 列表，一次 batch_plan；核对整批脚本／输入哈希、回传与自动动作，用户确认一个 token 后 batch_start。MCP 内部逐项准备、授权和登记，默认在当前会话推进一轮，以每项 job_id 确认提交；剩余任务由 batch_advance 继续。关闭客户端后集群继续计算。重连时用 batch_refresh 查调度器，job_sync_preview／job_sync_start 取回结果；新批次由 start_monitor 决定是否启用后台托管，可按批次传入或在配置文件中设定。批次按需启动的协调器完成后台任务后自行退出。同一批次可以包含多张输入卡。每项仍有独立 run 和远程目录；准备失败或输出冲突阻止整批提交，重复请求不会重交。完整参数、定向恢复和 CLI 见 [批量计算](docs/BATCH.md)。低层工具用于用户明确要求的手动操作、仅准备、已有 run 恢复或高级依赖流程；已有 run 不重新准备成新批次。
 
 需要 agent 退出后仍能推进完整任务时，先在 job_submission_plan 中明确批准 auto_submit／auto_sync 及回传、清理范围，再 job_authorize、job_lifecycle_start、monitor_start。用 job_lifecycle_get 读取持久进度和 pending_action；遇到 needs_attention 检查 failed_step 后 job_lifecycle_resume，已确认作业不重交。调度状态、应用判据和同步结果分别返回；无判据为 unverified，失败保留诊断数据，自动远程清理还要求共享保留声明全部释放，并在调度成功、判据通过且输出校验后执行。详见 [计算生命周期与恢复](docs/LIFECYCLE.md)。
 
@@ -285,7 +322,7 @@ OpenCode 的 `timeout` 是工具发现超时（毫秒）；长耗时调用的执
 清理失败／过期暂存可调用 `job_cache_cleanup(run_id, older_than_seconds=86400, dry_run=true)` 预览，授权计划须包含相应 cleanup_policy，再用 `dry_run=false` 执行。CLI 对应：
 
 ```bash
-/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/clusters.toml --state-dir /ABS/HPC_MCP/state \
+/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/config.toml --state-dir /ABS/HPC_MCP/state \
   cache-cleanup RUN_ID --older-than-seconds 86400
 # 实际清理：在同一命令末尾添加 --apply
 ```
@@ -299,9 +336,9 @@ OpenCode 的 `timeout` 是工具发现超时（毫秒）；长耗时调用的执
 现有脚本先用 `script_inspect` 只读分析，核对 SHA、行号与未解析项，再编写 handler 或导入低层模板。分析不执行原源码，Python 提交器不能直接作为批处理脚本提交。示例见 [脚本分析](examples/inspection/) 和 [MPI／GPU／容器资源](examples/resources/)；远程路径与队列须按站点调整。
 
 ```bash
-/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/clusters.toml \
+/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/config.toml \
   --state-dir /ABS/HPC_MCP/state script-inspect /remote/job.sh --cluster lab
-/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/clusters.toml \
+/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/config.toml \
   --state-dir /ABS/HPC_MCP/state script-generate slurm /ABS/HPC_MCP/repo/examples/resources/mpi-slurm.json
 ```
 
@@ -321,7 +358,7 @@ OpenCode 的 `timeout` 是工具发现超时（毫秒）；长耗时调用的执
 
 自动清理默认关闭，需明确设置 cleanup_policy；查询预算、重试和保留策略见 [监控参考](docs/REFERENCE.md#常驻监控与自动整理)，配置示例见 [examples/monitor](examples/monitor/)。
 
-本机关闭／休眠期间无法查询或下载，远程作业仍按调度器管理；醒来后按最新状态继续，不补跑积压轮询。detached 进程可跨 MCP 客户端退出，但不自动开机启动，注销时能否保留也取决于本机会话管理。需要服务托管时，可审查 [systemd 用户单元模板](examples/monitor/hpc-mcp-monitor.service)，将其中 /ABS/REPO 设为安装根目录下的 repo，/ABS/CONFIG 设为 clusters.toml，/ABS/STATE 设为 state；使用实际绝对路径替换后安装到 ~/.config/systemd/user/hpc-mcp-monitor.service；它使用前台 monitor-run 和已有登记策略，不要同时另起 monitor-start：
+本机关闭／休眠期间无法查询或下载，远程作业仍按调度器管理；醒来后按最新状态继续，不补跑积压轮询。detached 进程可跨 MCP 客户端退出，但不自动开机启动，注销时能否保留也取决于本机会话管理。需要服务托管时，可审查 [systemd 用户单元模板](examples/monitor/hpc-mcp-monitor.service)，将其中 /ABS/REPO 设为安装根目录下的 repo，/ABS/CONFIG 设为实际配置文件路径，/ABS/STATE 设为 state；使用实际绝对路径替换后安装到 ~/.config/systemd/user/hpc-mcp-monitor.service；它使用前台 monitor-run 和已有登记策略，不要同时另起 monitor-start：
 
 ```bash
 systemctl --user daemon-reload
@@ -350,8 +387,8 @@ MCP 提供 `update_check(force=false, max_age_seconds=86400, timeout=10)` 和 `u
 更新查询使用轻量引用及不附带文件差异的分页比较，每个响应最多读取 1 MiB。失败时 `update_available=null`；按 `error_code`、`retryable` 和 `suggested_action` 处理，限流时遵守 `retry_after_seconds`。响应过大或格式错误不能靠反复重试解决。`last_successful_check` 只是带时间、`stale=true` 和 `same_installation` 标记的旧证据，不代表本次已验证或已是最新；失败不覆盖原成功缓存。计划同时提供文字 `blockers` 和结构化 `blocker_details`。
 
 ```bash
-/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/clusters.toml --state-dir /ABS/HPC_MCP/state update-check
-/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/clusters.toml --state-dir /ABS/HPC_MCP/state update-plan --force --selected-tool-profile batch --save-plan
+/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/config.toml --state-dir /ABS/HPC_MCP/state update-check
+/ABS/HPC_MCP/repo/.venv/bin/hpc-mcp --config /ABS/HPC_MCP/config.toml --state-dir /ABS/HPC_MCP/state update-plan --force --selected-tool-profile batch --save-plan
 ```
 
 示例明确选择升级后使用 batch；需要兼容手工入口时显式选择 advanced。执行前检查 `compatibility` 中的目标默认值、生效模式、隐藏／更名工具和推荐入口，不静默修改客户端启动配置。独立 CLI 无法知道客户端原来是否写了 `--tool-profile`；也可用 `--configured-tool-profile default|batch|advanced` 报告已经核实的原配置。目标元数据缺失、无效或需要手动迁移时不生成更新命令，不能把当前版本的默认值套给目标版本。
@@ -375,7 +412,7 @@ MCP 提供 `update_check(force=false, max_age_seconds=86400, timeout=10)` 和 `u
 
 旧版没有这些工具、更新检查仍因完整响应超限而失败，或不识别新的兼容性参数时，需要先按以下命令手动更新一次。执行前人工核对目标工具目录及 batch／advanced 选择；备份数据后更新，重启仍使用原来的配置、状态路径，并确认 `server_version`／`update_check`／`update_plan` 可用。
 
-停止客户端中的本服务，备份 `clusters.toml` 和**整个状态目录**（包含数据库、输入快照、输出及归档），再进入原安装的 repo 更新：
+停止客户端中的本服务，备份当前配置文件 和**整个状态目录**（包含数据库、输入快照、输出及归档），再进入原安装的 repo 更新：
 
 ```bash
 cd -- /ABS/HPC_MCP/repo
@@ -412,7 +449,7 @@ codex mcp list
 
 只执行实际使用的客户端步骤。OpenCode 用户删除对应配置作用域中的 `mcp["hpc-mcp"]` 条目；手动配置 Codex 的用户删除对应 `[mcp_servers.hpc-mcp]` 表。重启客户端，确认服务不再出现；迁移遗留的旧条目也应移除。
 
-包卸载保留 `clusters.toml`、本地状态目录、显式指定的同步目标，以及集群上的作业和文件。卸载不会取消远程作业：需要取消时，应在解除注册前调用 `job_cancel` 或使用调度器命令，并确认结果。
+包卸载保留配置文件、本地状态目录、显式指定的同步目标，以及集群上的作业和文件。卸载不会取消远程作业：需要取消时，应在解除注册前调用 `job_cancel` 或使用调度器命令，并确认结果。
 
 默认安装的卸载范围是该 agent 数据目录中的专用 hpc-mcp/ 子目录，不是整个 agent 数据目录。用户指定的外部安装按实际注册路径处理。
 

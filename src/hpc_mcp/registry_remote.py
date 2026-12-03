@@ -221,8 +221,8 @@ def locked(request, initialize):
 def tasks(db, request, response):
     action, results = request['action'], []
     ids = request.get('run_ids', [])
-    if not isinstance(ids, list) or not 1 <= len(ids) <= 500:
-        raise ValueError('1..500 explicit run IDs required')
+    if not isinstance(ids, list) or not 1 <= len(ids) <= request.get('max_run_ids', 500):
+        raise ValueError('explicit run IDs outside retention.max_run_ids')
     if len(set(ids)) != len(ids) or any(not re.fullmatch('r_[a-f0-9]{32}', r) for r in ids):
         raise ValueError('invalid run IDs')
     holder = request.get('holder')
@@ -265,7 +265,7 @@ def tasks(db, request, response):
                 raise ValueError('dependency registration identity mismatch')
             previous = task['holds'].get(holder)
             if previous is None or previous['released']:
-                if previous is None and len(task['holds']) >= 1000:
+                if previous is None and len(task['holds']) >= request.get('holders_per_task', 1000):
                     raise ValueError('too many holders for one task')
                 task['holds'][holder] = {'released': False, 'reason': request.get('reason', ''),
                                         'created_at': time.time(), 'manual_override': action == 'hold'}

@@ -1,10 +1,11 @@
 """Validated local configuration; SSH credentials stay in OpenSSH configuration."""
 
+from copy import deepcopy
+from functools import lru_cache
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import re
-import tomllib
-import json
+from . import preferences
 import os
 import tempfile
 import fcntl
@@ -106,7 +107,8 @@ class ConfigManager:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.with_suffix(self.path.suffix + ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            current = load_config(self.path) if self.path.exists() else {}
+            original = preferences.contents(self.path, optional=True)
+            current = deepcopy(_clusters(original))
             if expected_current_digest is not ...:
                 from .onboarding_store import digest
                 actual = digest(asdict(current[name])) if name in current else None
@@ -122,22 +124,21 @@ class ConfigManager:
                 current[name] = Cluster(name=name, **values)
             except TypeError as exc:
                 raise ValueError(str(exc)) from exc
-            lines = []
-            for key, cluster in current.items():
-                lines.append(f"[clusters.{json.dumps(key)}]")
-                for option, value in asdict(cluster).items():
-                    if option == "name":
-                        continue
-                    lines.append(f"{option} = {json.dumps(value, ensure_ascii=False)}")
-                lines.append("")
-            # JSON scalars/arrays used here are also valid TOML values.
+            # Edit only the requested keys, retaining nested policies and TOML comments.
+            import tomlkit
+            document = tomlkit.parse(original.decode('utf-8'))
+            section = document.setdefault("clusters", {}).setdefault(name, {})
+            for option, value in settings.items():
+                section[option] = list(value) if isinstance(value, tuple) else value
             descriptor, temporary = tempfile.mkstemp(dir=self.path.parent, prefix=".clusters-")
             try:
                 with os.fdopen(descriptor, "w") as file:
-                    file.write("\n".join(lines))
+                    file.write(tomlkit.dumps(document))
                     file.flush()
                     os.fsync(file.fileno())
                 load_config(temporary)
+                if preferences.contents(self.path, optional=True) != original:
+                    raise ValueError('configuration changed during update; retry from the current file')
                 os.replace(temporary, self.path)
             finally:
                 if os.path.exists(temporary):
@@ -147,17 +148,23 @@ class ConfigManager:
         return self.get(name)
 
 
-def load_config(path: str | Path) -> dict[str, Cluster]:
-    with Path(path).open("rb") as file:
-        data = tomllib.load(file)
-    if set(data) != {"clusters"} or not isinstance(data["clusters"], dict):
-        raise ValueError("configuration must contain a [clusters.<name>] table")
+@lru_cache(maxsize=8)
+def _clusters(raw):
+    data = preferences.parsed(raw)
+    sections, _ = preferences.resolved(raw, None)
     clusters = {}
-    for name, values in data["clusters"].items():
-        if not isinstance(values, dict):
-            raise ValueError(f"cluster {name} must be a table")
+    for name, values in preferences.table(data.get("clusters", {}), "clusters").items():
+        preferences.table(values, f"clusters.{name}")
         try:
-            clusters[name] = Cluster(name=name, **values)
+            preferences.resolved(raw, name)
+            clusters[name] = Cluster(name=name, **{k: v for k, v in values.items() if k not in sections})
         except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid cluster {name}: {exc}") from exc
+            raise ValueError(f'clusters.{name}: {exc}') from exc
     return clusters
+
+
+def load_config(path: str | Path) -> dict[str, Cluster]:
+    try:
+        return deepcopy(_clusters(preferences.contents(path)))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid configuration {path}: {exc}") from exc

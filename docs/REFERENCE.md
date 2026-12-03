@@ -132,7 +132,7 @@ OpenMP 线程通过 environment 显式设置；整数 OMP_NUM_THREADS 不得超�
 
 ## 计算生命周期与恢复
 
-日常计算默认 [batch 入口](BATCH.md)，单个输入同样用一项 tasks：batch_plan(request_key,name,cluster,project_root,tasks,automation=null,limits=null,start_monitor=true,monitor_settings=null,compact=true)；batch_start(batch_id,review_token,confirmation_note)；只读 batch_status(batch_id,limit=50,offset=0,include_completed=false)。控制工具为 batch_pause、batch_resume(task_ids=null)、batch_review(compact=true)。最多 500 项、请求 1 MiB、计划 4 MiB。明确清单、每项独立快照、一次批准和后台归位；删除默认关闭，未知应用仍需用户脚本。低层工具保留手动／仅准备／诊断／已有 run 和高级依赖场景。SDK annotations 区分只读状态与生成／执行副作用，但不承诺跳过客户端审批。
+日常计算默认 [batch 入口](BATCH.md)，单个输入同样用一项 tasks：batch_plan(request_key,name,cluster,project_root,tasks,automation=null,limits=null,start_monitor=null,monitor_settings=null,compact=true)；batch_start(batch_id,review_token,confirmation_note)；只读 batch_status(batch_id,limit=50,offset=0,include_completed=false)。控制工具为 batch_pause、batch_resume(task_ids=null)、batch_review(compact=true)。默认前台推进，任务数、请求和计划大小默认分别为 500 项、1 MiB 和 4 MiB，可在 `[batch]` 设定。明确清单、每项独立快照、一次批准和后台归位；删除默认关闭，未知应用仍需用户脚本。低层工具保留手动／仅准备／诊断／已有 run 和高级依赖场景。SDK annotations 区分只读状态与生成／执行副作用，但不承诺跳过客户端审批。
 
 以下工具复用提交授权、monitor 和同步 worker。默认不启用，状态在 run.lifecycle 与事件中持久保存；查看不连接集群。完整流程与恢复示例见 [LIFECYCLE.md](LIFECYCLE.md)。
 
@@ -168,7 +168,7 @@ CLI 对应 `template-import NAME DEFINITION.json`、`template-list`、`template-
 优先级为：本次工具参数 → 作业准备时保存的文件选择 → 集群默认值。传输超时、校验、压缩和布局默认使用当前集群配置。
 `None`/参数省略表示继承；空列表表示明确不包含／不排除任何模式。所有生效的同步参数保存到 `sync_options` 和事件历史。
 
-`settings_get()` 返回完整默认设置模板和运行时路径；`settings_get(cluster)` 返回有效设置；`cluster_configure(cluster, settings)` 接受部分 JSON 设置并原子保存 TOML，立即更新服务中的配置。
+`config-template` 导出可编辑的完整模板，`config-check --cluster lab` 校验文件并展示该集群解析出的默认值。`settings_get()` 返回全局默认值与运行时路径，`defaults` 为有效设置，`sources` 标注文件中的逐字段覆盖来源。`settings_get(cluster)` 返回有效设置；`cluster_configure(cluster, settings)` 接受部分 JSON 设置并原子保存 TOML，立即更新服务中的配置。
 服务启动时的配置路径和状态路径分别由 `--config`/`HPC_MCP_CONFIG`、`--state-dir`/`HPC_MCP_STATE` 设置，不能在运行中移动历史数据库。
 
 ## 独立项目任务
@@ -199,7 +199,7 @@ CLI 对应 `template-import NAME DEFINITION.json`、`template-list`、`template-
 | `transfer_checksum` | `true` | rsync 使用内容校验比较文件 |
 | `transfer_compress` | `false` | rsync 传输压缩 |
 | `max_input_bytes` | `1073741824`，正整数 bytes | 准备时允许的输入总大小 |
-| `input_exclude` | `.git,.venv,__pycache__,.aws,.ssh,.codex,.agents,.hpc-mcp,.xn02,.hpc-mcp-sync,clusters.toml` 数组 | 输入排除，按文件名或相对路径 glob 匹配 |
+| `input_exclude` | `.git,.venv,__pycache__,.aws,.ssh,.codex,.agents,.hpc-mcp,.xn02,.hpc-mcp-sync,clusters.toml` 数组 | 输入排除，按文件名或相对路径 glob 匹配；当前配置文件按实际路径单独排除 |
 
 修改 `ssh_host`、调度器、工作根目录或初始化文件不会迁移旧作业，旧作业会拒绝使用不一致的连接配置。
 其他设置可更新后立即使用；从文件手动修改设置需重启当前 MCP 进程。
@@ -239,8 +239,8 @@ CLI 对应 `template-import NAME DEFINITION.json`、`template-list`、`template-
 ## CLI 对应选项
 
 ```bash
-hpc-mcp --config /abs/clusters.toml config-get lab
-hpc-mcp --config /abs/clusters.toml config-set lab '{"sync_layout":"direct","sync_overwrite":"replace"}'
+hpc-mcp --config /abs/config.toml config-get lab
+hpc-mcp --config /abs/config.toml config-set lab '{"sync_layout":"direct","sync_overwrite":"replace"}'
 hpc-mcp prepare lab /abs/input job.sh --output-mode filtered --output '*.chk' --output '*.log' \
   --output-exclude '*.tmp' --input-exclude '*.bak' --max-input-bytes 2147483648
 hpc-mcp sync RUN_ID --mode all --exclude '*.tmp' --destination /abs/results \

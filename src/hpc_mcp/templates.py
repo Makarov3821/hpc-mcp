@@ -150,19 +150,22 @@ class TemplateService:
 
     def job_prepare_generated(self, cluster: str, input_dir: str, spec: dict, outputs: list[str],
                               project_root: str | None = None, input_files: list[str] | None = None,
-                              script_name: str = "hpc-mcp-job.sh", output_exclude: list[str] | None = None,
+                              script_name: str | None = None, output_exclude: list[str] | None = None,
                               input_exclude: list[str] | None = None, max_input_bytes: int | None = None,
                               context: dict | None = None,
                               application_context: dict | None = None) -> dict:
         self.jobs.refresh_clusters()
         if cluster not in self.jobs.clusters:
             raise ValueError(f"unknown cluster: {cluster}")
+        if script_name is None:
+            from .preferences import effective
+            script_name = effective(self.jobs.config_path, cluster)[0]["scripts"]["script_name"]
         script_name = relative_path(script_name)
         if "/" in script_name or script_name.startswith((".hpc-mcp-", ".xn02-")):
             raise ValueError("script_name must be a nonreserved filename")
         if not outputs:
             raise ValueError("generated jobs require explicit outputs")
-        rendered = script_generate(self.jobs.clusters[cluster].scheduler, spec)
+        rendered = script_generate(self.jobs.clusters[cluster].scheduler, spec, self.jobs.config_path, cluster)
         if input_files is not None and (not isinstance(input_files, list) or
                                        any(not isinstance(path, str) for path in input_files)):
             raise ValueError("input_files must be a list of relative strings")
@@ -197,7 +200,7 @@ class TemplateService:
         if cluster not in self.jobs.clusters or self.jobs.clusters[cluster].scheduler != effective["scheduler"]:
             raise ValueError("template scheduler does not match the configured cluster")
         result = self.job_prepare_generated(cluster, input_dir, effective["spec"], effective["outputs"],
-            project_root, effective.get("input_files"), effective.get("script_name", "hpc-mcp-job.sh"),
+            project_root, effective.get("input_files"), effective.get("script_name"),
             effective.get("output_exclude"), effective.get("input_exclude"), effective.get("max_input_bytes"),
             {"name": name, "version": template["version"], "sha256": template["sha256"],
              "parameters": bindings, "definition": deepcopy(template["definition"])})

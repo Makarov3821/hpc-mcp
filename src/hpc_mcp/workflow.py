@@ -104,7 +104,7 @@ class WorkflowService:
                        for stage in sorted({t['stage'] for t in v['tasks'].values()})}} for v in values]}
 
     def plan(self, name, run_ids, dependencies=None, limits=None, automation=None,
-             _workflow_id=None, _permissions_by_run=None):
+             _workflow_id=None, _permissions_by_run=None, _query_settings=None, _planning=None):
         from .submission import build, automation as permission_policy
         if not isinstance(name, str) or not name.strip() or len(name) > 100:
             raise ValueError('workflow name must be nonempty and at most 100 characters')
@@ -114,17 +114,26 @@ class WorkflowService:
                 or any(not isinstance(r, str) for r in run_ids) or len(set(run_ids)) != len(run_ids)):
             raise ValueError('run_ids must contain 1..500 unique prepared runs')
         try:
+            from .preferences import effective
+            if _workflow_id is None:
+                config, _ = effective(self.jobs.config_path)
+                limits = {**config['batch']['limits'], **(limits or {})}
+                _query_settings = config['monitor']
+                _planning = config['planning']
             policy = WorkflowLimits(**(limits or {}))
         except TypeError as exc:
             raise ValueError(str(exc)) from exc
+        if _planning is None:
+            from .preferences import defaults
+            _planning = defaults()['planning']
         runs = {rid: self.jobs.history.get(rid) for rid in run_ids}
         for run in runs.values():
             self.jobs._cluster(run)
             if run['phase'] != 'prepared' or run.get('job_id'):
                 raise ValueError('only unsubmitted prepared runs can enter a new workflow')
         edges = [] if dependencies is None else dependencies
-        if not isinstance(edges, list) or len(edges) > 1000:
-            raise ValueError('dependencies must contain at most 1000 edges')
+        if not isinstance(edges, list) or len(edges) > _planning['dependency_edges']:
+            raise ValueError(f"dependencies exceed planning.dependency_edges={_planning['dependency_edges']}")
         parents = {rid: [] for rid in run_ids}
         for edge in edges:
             if not isinstance(edge, dict) or set(edge) - {'run_id', 'parent_run_id', 'condition', 'files'}:
@@ -140,8 +149,8 @@ class WorkflowService:
             if condition == 'application_succeeded' and parent_run.get('application', {}).get('kind') != 'gaussian':
                 raise ValueError('application_succeeded currently requires a prepared Gaussian parent')
             files = edge.get('files', [])
-            if not isinstance(files, list) or len(files) > 64 or (condition == 'files_ready' and not files):
-                raise ValueError('files_ready requires explicit file mappings, at most 64')
+            if not isinstance(files, list) or len(files) > _planning['files_per_edge'] or (condition == 'files_ready' and not files):
+                raise ValueError(f"files_ready requires explicit mappings within planning.files_per_edge={_planning['files_per_edge']}")
             canonical = []
             for mapping in files:
                 if not isinstance(mapping, dict) or set(mapping) != {'source', 'target'}:
@@ -196,11 +205,14 @@ class WorkflowService:
         plan = {'version': 2, 'name': name, 'run_ids': run_ids, 'dependencies': parents, 'limits': asdict(policy),
                 'runs': frozen, 'execution_plans': frozen, 'external_plans': external,
                 'derivation_requires_confirmation': True}
+        plan['max_plan_bytes'] = _planning['workflow_plan_bytes']
+        if _query_settings is not None:
+            plan['query_settings'] = {k: _query_settings[k] for k in ('query_concurrency', 'batch_queries')}
         value = {'workflow_id': workflow_id, 'created_at': now(), 'plan': plan, 'review_token': digest(plan),
                  'enabled': False, 'next_tick_at': 0, 'submission_times': [], 'confirmation': None,
                  'tasks': {rid: {'source_run_id': rid, 'run_id': rid, 'stage': 'waiting', 'attempts': 0} for rid in run_ids}}
-        if len(json.dumps(value).encode()) > 4 * 1024 * 1024:
-            raise ValueError('workflow plan exceeds 4 MiB')
+        if len(json.dumps(value).encode()) > plan['max_plan_bytes']:
+            raise ValueError('workflow plan exceeds planning.workflow_plan_bytes')
         with state_lock(self.jobs.history, 'workflow-dispatch.lock'):
             with ExitStack() as locks, self.jobs.history.connect() as db:
                 for rid in sorted(run_ids):
@@ -258,8 +270,8 @@ class WorkflowService:
                     for rid in downloads if rid not in value['tasks'] and downloads[rid]}
                 plan = dict(value['plan'], version=2, execution_plans=frozen, external_plans=external,
                             derivation_requires_confirmation=True)
-                if len(json.dumps(plan).encode()) > 4 * 1024 * 1024:
-                    raise ValueError('workflow plan exceeds 4 MiB')
+                if len(json.dumps(plan).encode()) > plan.get('max_plan_bytes', 4194304):
+                    raise ValueError('workflow plan exceeds planning.workflow_plan_bytes')
                 value.setdefault('reviews', []).append({'time': now(), 'previous_token': value['review_token']})
                 value.update(plan=plan, review_token=digest(plan), enabled=False, confirmation=None, next_tick_at=0, authorization_error=None)
                 for task in value['tasks'].values():

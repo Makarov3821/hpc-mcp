@@ -58,7 +58,10 @@ def covered(pattern, sync):
     return False
 
 
-def policy(values, sync):
+def policy(values, sync, limits=None):
+    limits = limits or {}
+    patterns_limit = limits.get('output_patterns', 256)
+    matches_limit = limits.get('max_min_matches', 50000)
     from .jobs import relative_path
     if not isinstance(values, dict) or set(values) - {
             'strategy', 'required_outputs', 'optional_outputs', 'allow_unverified_application'}:
@@ -71,8 +74,8 @@ def policy(values, sync):
         raise ValueError('allow_unverified_application must be boolean')
     required, optional = values.get('required_outputs', []), values.get('optional_outputs', [])
     if (not isinstance(required, list) or not isinstance(optional, list)
-            or len(required) > 256 or len(optional) > 256):
-        raise ValueError('required/optional outputs must be arrays of at most 256 entries')
+            or len(required) > patterns_limit or len(optional) > patterns_limit):
+        raise ValueError(f'required/optional outputs must be arrays of at most {patterns_limit} entries')
     normalized = []
     for entry in required:
         if isinstance(entry, str):
@@ -84,8 +87,8 @@ def policy(values, sync):
             raise ValueError('necessary outputs must be file patterns, not directory selectors')
         pattern = relative_path(raw)
         minimum = entry.get('min_matches', 1)
-        if type(minimum) is not int or not 1 <= minimum <= 50000:
-            raise ValueError('min_matches must be 1..50000')
+        if type(minimum) is not int or not 1 <= minimum <= matches_limit:
+            raise ValueError(f'min_matches must be 1..{matches_limit}')
         if not any(c in pattern for c in '*?[') and minimum != 1:
             raise ValueError('literal output paths can match exactly one file')
         normalized.append({'pattern': pattern, 'min_matches': minimum})

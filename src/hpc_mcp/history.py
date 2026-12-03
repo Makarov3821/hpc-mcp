@@ -22,7 +22,8 @@ def now() -> str:
 
 
 class History:
-    def __init__(self, root: str | Path):
+    def __init__(self, root: str | Path, config_path=None):
+        self.config_path = config_path
         self.root = Path(root).expanduser().resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.database = self.root / "history.sqlite3"
@@ -50,6 +51,14 @@ class History:
             """)
         from .approvals import ApprovalPolicy
         self.approvals = ApprovalPolicy(self.root)
+
+    def settings(self):
+        from .preferences import effective
+        values, sources = effective(self.config_path)
+        policy = values['history']
+        if 'history.telemetry_events_per_run' not in sources:
+            policy['telemetry_events_per_run'] = TELEMETRY_LIMIT
+        return policy
 
     @contextmanager
     def connect(self):
@@ -99,7 +108,7 @@ class History:
                 db.execute("DELETE FROM events WHERE run_id=? AND kind IN (?,?,?,?) AND id <= "
                     "(SELECT id FROM events WHERE run_id=? AND kind IN (?,?,?,?) "
                     "ORDER BY id DESC LIMIT 1 OFFSET ?)",
-                    (run_id, *TELEMETRY_KINDS, run_id, *TELEMETRY_KINDS, TELEMETRY_LIMIT - 1))
+                    (run_id, *TELEMETRY_KINDS, run_id, *TELEMETRY_KINDS, self.settings()['telemetry_events_per_run'] - 1))
             db.execute("INSERT INTO events(run_id,time,kind,detail) VALUES (?,?,?,?)",
                        (run_id, now(), kind, json.dumps(detail)))
         return run
@@ -119,6 +128,7 @@ class History:
         if type(after_id) is not int or after_id < 0 or type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError('after_id must be nonnegative and limit must be 1..500')
         self.get(run_id)
+        settings = self.settings()
         items, size, more = [], 0, False
         with self.connect() as db:
             rows = db.execute("SELECT id,time,kind,detail FROM events WHERE run_id=? AND id>? "
@@ -126,13 +136,16 @@ class History:
             for i, t, k, detail in rows:
                 raw = detail.encode()
                 item = {'id': i, 'time': t, 'kind': k}
-                if len(raw) > MAX_EVENT_DETAIL_BYTES:
+                if len(raw) > settings['event_summary_bytes']:
                     item.update(detail={'bytes': len(raw),
                         'sha256': hashlib.sha256(raw).hexdigest()}, detail_omitted=True)
                 else:
                     item['detail'] = json.loads(detail)
                 item_bytes = len(json.dumps(item).encode())
-                if len(items) >= limit or size + item_bytes > MAX_EVENT_PAGE_BYTES:
+                if not items and item_bytes > settings['event_page_bytes']:
+                    item.update(detail={'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}, detail_omitted=True)
+                    item_bytes = len(json.dumps(item).encode())
+                if len(items) >= limit or size + item_bytes > settings['event_page_bytes']:
                     more = True
                     break
                 items.append(item); size += item_bytes

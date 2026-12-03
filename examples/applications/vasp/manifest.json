@@ -9,6 +9,26 @@
   "parameters": {
     "type": "object",
     "properties": {
+      "mpi_init_script": {
+        "type": "string",
+        "default": "",
+        "pattern": "(?:/[A-Za-z0-9_./-]+)?"
+      },
+      "no_avx512_queues": {
+        "type": "array",
+        "default": [
+          "xp40mc12"
+        ],
+        "items": {
+          "type": "string",
+          "pattern": "[A-Za-z0-9_.-]+"
+        }
+      },
+      "hdf5_lib_dir": {
+        "type": "string",
+        "default": "/apps/Tools/HDF5/hdf5-1.12.2/lib",
+        "pattern": "/[A-Za-z0-9_./-]+"
+      },
       "queue": {
         "type": "string",
         "default": "xppn2",
@@ -96,5 +116,6 @@
     },
     "additionalProperties": false
   },
-  "dependencies": []
+  "dependencies": [],
+  "input_files_parameter": "input_files"
 }

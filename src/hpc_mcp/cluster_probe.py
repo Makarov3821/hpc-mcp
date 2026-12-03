@@ -10,7 +10,8 @@ from .schedulers import COMMANDS
 
 
 class ClusterProbe:
-    def __init__(self, service, store):
+    def __init__(self, service, store, config_path=None):
+        self.config_path = config_path
         self.service, self.store = service, store
 
     def probe(self, ssh_host, scheduler=None, work_root=None, paths=None,
@@ -36,8 +37,10 @@ class ClusterProbe:
         if work_root is not None:
             absolute(work_root, 'work_root')
         paths = [] if paths is None else paths
-        if not isinstance(paths, list) or len(paths) > 64:
-            raise ValueError('paths must contain at most 64 explicit remote paths')
+        from .preferences import effective
+        maximum = effective(self.config_path, cluster)[0]['probe']['max_paths']
+        if not isinstance(paths, list) or len(paths) > maximum:
+            raise ValueError(f'paths must contain at most {maximum} explicit remote paths')
         for path in paths:
             absolute(path, 'explicit path')
         commands = sorted(set(COMMANDS['lsf'] + COMMANDS['slurm'] + ('rsync', 'sha256sum')))

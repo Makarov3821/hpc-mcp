@@ -74,7 +74,7 @@ def automation(jobs, run, options=None):
     # Omit the new field for old plans so existing signed tokens remain valid.
     if 'release_policy' in values:
         from .finalization import policy
-        result['release_policy'] = policy(values['release_policy'], sync)
+        result['release_policy'] = policy(values['release_policy'], sync, run.get('planning'))
     return result
 
 
@@ -98,8 +98,8 @@ def build(jobs, run, permissions=None, verify_files=True):
     previous = run.get('submission_plan') or {}
     text = previous.get('script_text') if run['phase'] in ('submitted', 'submitting', 'submission_unknown', 'rejected') else None
     if text is None and (snapshot / script).is_file():
-        if entry['size'] > 1024 ** 2:
-            raise ValueError('submission script exceeds 1 MiB plan budget')
+        if entry['size'] > run.get('planning', {}).get('script_bytes', 1024 ** 2):
+            raise ValueError('submission script exceeds planning.script_bytes')
         text = (snapshot / script).read_text()
     permissions = automation(jobs, run, permissions)
     result = {'version': 1, 'run_id': rid, 'created_at': run['created_at'],
@@ -117,8 +117,8 @@ def build(jobs, run, permissions=None, verify_files=True):
     if 'release_policy' in permissions:
         from .finalization import contract
         result['release_contract'] = contract(jobs, run, permissions['release_policy'])
-    if len(json.dumps(result, allow_nan=False).encode()) > 4 * 1024 ** 2:
-        raise ValueError('submission plan exceeds 4 MiB')
+    if len(json.dumps(result, allow_nan=False).encode()) > run.get('planning', {}).get('run_plan_bytes', 4 * 1024 ** 2):
+        raise ValueError('submission plan exceeds planning.run_plan_bytes')
     return result
 
 

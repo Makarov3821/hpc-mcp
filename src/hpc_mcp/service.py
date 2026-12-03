@@ -9,9 +9,9 @@ from .ssh import SSHTransport
 
 
 class ClusterService:
-    def __init__(self, clusters: dict[str, Cluster], transport=None):
+    def __init__(self, clusters: dict[str, Cluster], transport=None, config_path=None):
         self.clusters = clusters
-        self.transport = transport if transport is not None else SSHTransport()
+        self.transport = transport if transport is not None else SSHTransport(config_path)
 
     def list_clusters(self) -> list[dict]:
         return [{"name": c.name, "ssh_host": c.ssh_host, "scheduler": c.scheduler,

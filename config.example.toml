@@ -1,0 +1,17 @@
+# Copy to config.toml and replace the SSH alias and remote work directory.
+[clusters.lab]
+ssh_host = "my-ssh-alias"
+scheduler = "lsf"
+work_root = "/shared/jobs"
+
+# New batches on lab. Use [batch.limits] for defaults shared by all clusters.
+[clusters.lab.batch.limits]
+submissions_per_minute = 20
+max_submissions_per_tick = 20
+max_in_flight = 88
+poll_interval_seconds = 30
+
+# Optional defaults for the registered VASP application.
+# [clusters.lab.applications.vasp.parameters]
+# nodes = 4
+# cores_per_node = 28

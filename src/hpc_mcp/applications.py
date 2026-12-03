@@ -1,6 +1,7 @@
 """Versioned, reviewed local application handlers; no model calls or remote submission."""
 from contextlib import contextmanager
 from copy import deepcopy
+from .preferences import effective as effective_config
 from dataclasses import asdict
 import fcntl
 import hashlib
@@ -95,7 +96,7 @@ class ApplicationService:
         self.jobs = jobs
         self.root = jobs.history.root / 'applications'
         self.index = self.root / 'registry.json'
-        self.runner = HandlerRunner(jobs.history.root)
+        self.runner = HandlerRunner(jobs.history.root, jobs.config_path)
 
     @staticmethod
     def name(value):
@@ -144,14 +145,15 @@ class ApplicationService:
 
     def validate_manifest(self, manifest):
         fields = {'interface_version', 'application', 'scheduler', 'clusters', 'parameters', 'description',
-                  'timeout_seconds', 'max_output_bytes', 'dependencies', 'validation'}
+                  'timeout_seconds', 'max_output_bytes', 'dependencies', 'validation', 'input_files_parameter'}
         if not isinstance(manifest, dict) or set(manifest) - fields or manifest.get('interface_version') != 1:
             raise ValueError('unsupported manifest or interface version')
         self.name(manifest.get('application'))
         if manifest.get('scheduler') not in ('lsf', 'slurm'):
             raise ValueError('manifest must specify one scheduler')
+        setup = effective_config(self.jobs.config_path)[0]['setup']
         clusters = manifest.get('clusters')
-        if not isinstance(clusters, list) or not clusters or len(clusters) > 32 or any(not isinstance(c, str) for c in clusters):
+        if not isinstance(clusters, list) or not clusters or len(clusters) > setup['cluster_bindings'] or any(not isinstance(c, str) for c in clusters):
             raise ValueError('manifest requires explicit cluster names')
         schema = manifest.get('parameters')
         schema_check(schema)
@@ -162,8 +164,13 @@ class ApplicationService:
             if type(value) is not int or not low <= value <= high:
                 raise ValueError(f'{key} outside bounds')
         deps = manifest.get('dependencies', [])
-        if not isinstance(deps, list) or len(deps) > 32 or len(set(d for d in deps if isinstance(d, str))) != len(deps) or any(not isinstance(d, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', d) for d in deps):
+        if not isinstance(deps, list) or len(deps) > setup['dependencies'] or len(set(d for d in deps if isinstance(d, str))) != len(deps) or any(not isinstance(d, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', d) for d in deps):
             raise ValueError('dependencies must be importable top-level module names; no automatic pip install')
+        if 'input_files_parameter' in manifest:
+            key = manifest['input_files_parameter']
+            prop = manifest['parameters']['properties'].get(key) if isinstance(key, str) else None
+            if not prop or prop.get('type') != 'array' or prop.get('items', {}).get('type') != 'string':
+                raise ValueError('input_files_parameter must name an array of relative paths')
         validation = manifest.get('validation')
         if validation is not None:
             if not isinstance(validation, dict) or set(validation) != {'log', 'success_marker', 'failure_marker'}:
@@ -229,8 +236,9 @@ class ApplicationService:
                 if flow.get('business') and (_setup_origin is None or _setup_origin['flow_id'] != parts[0]):
                     raise ApplicationError('application_setup_flow_required', 'Install managed workspace bundles through setup_flow_step.')
         files = file_manifest(source)
-        if sum(f['size'] for f in files) > 2097152 or len(files) > 128:
-            raise ValueError('plugin bundle exceeds 2 MiB / 128 files')
+        setup = effective_config(self.jobs.config_path)[0]['setup']
+        if sum(f['size'] for f in files) > setup['plugin_bytes'] or len(files) > setup['plugin_files']:
+            raise ValueError('plugin bundle exceeds setup.plugin_bytes or setup.plugin_files')
         names = {f['path'] for f in files}
         if not {'handler.py', 'manifest.json'} <= names or not any(n.startswith('original/') for n in names):
             raise ValueError('bundle requires handler.py, manifest.json and original/ source')
@@ -423,11 +431,15 @@ class ApplicationService:
             dependencies = self.runner.dependencies(record['manifest'])
         except RunnerError as exc:
             raise ApplicationError(exc.code, str(exc), **exc.details) from exc
+        runner_settings = asdict(self.runner.settings())
+        previous = record.get('activation_plan', {}).get('runner_settings', {})
+        if previous and 'max_snapshot_entries' not in previous and runner_settings['max_snapshot_entries'] == 8192:
+            del runner_settings['max_snapshot_entries']
         return {'application': record['application'], 'version': record['version'],
                 'review_token': record['review_token'], 'review_sha256': digest(record.get('review')),
                 'manifest': record['manifest'], 'files': record['files'],
                 'cluster_settings': settings, 'dependencies': dependencies,
-                'runner_settings': asdict(self.runner.settings())}
+                'runner_settings': runner_settings}
 
     def activation_plan(self, application, version):
         from .approvals import digest as approval_digest
@@ -467,7 +479,7 @@ class ApplicationService:
             return {'ok': True, 'application': record, 'restart_required': True}
 
     def prepare(self, application, cluster, input_path, project_root, parameters=None, version=None,
-                _run_id=None, _batch_context=None):
+                _run_id=None, _batch_context=None, _defaults=None, _validation=None, _planning=None):
         self.jobs.refresh_clusters()
         with self.locked():
             index = self.read_index()
@@ -502,6 +514,14 @@ class ApplicationService:
             directory = local if local.is_dir() else local.parent
             run_id = _run_id or 'r_' + uuid.uuid4().hex
             remote = target.work_root.rstrip('/') + '/' + run_id
+            if _defaults is None:
+                from .preferences import effective
+                settings, _ = effective(self.jobs.config_path, cluster)
+                _defaults = settings['applications'].get(application, {})
+                _validation = settings['validation']
+            if parameters is not None and not isinstance(parameters, dict):
+                raise ValueError('parameters must be an object')
+            parameters = {**_defaults.get('parameters', {}), **(parameters or {})}
             request = {'input_path': str(local), 'input_dir': str(directory), 'input_name': local.name if local.is_file() else None,
                        'remote_dir': remote, 'scheduler': target.scheduler, 'parameters': parameters or {}}
             result, bindings = self.execute(record, path, request, target.input_exclude)
@@ -512,10 +532,11 @@ class ApplicationService:
                 generation_context={'mode': 'application-handler-v1', 'spec': {'resources': result.get('resources', {})}, 'runner': result['_execution']},
                 template_context={'application_plugin': {'application': application, 'version': record['version'],
                     'review_token': record['review_token'], 'parameters': bindings, 'request': request,
-                    'root': str(self.root), 'cluster_settings': asdict(target)},
+                    'root': str(self.root), 'cluster_settings': asdict(target),
+                    'validation_budget': _validation},
                     **({'batch': _batch_context} if _batch_context else {})},
                 application_context={'kind': application, 'plugin_version': record['version']},
-                prepared_run_id=run_id, trusted_handler=True)
+                prepared_run_id=run_id, trusted_handler=True, planning=_planning)
             return response
 
     def blockers(self, application, version=None):
@@ -610,7 +631,7 @@ class ApplicationService:
                 generated_script=rendered['script'], template_context=context,
                 application_context=original.get('application'),
                 generation_context={'mode': 'application-handler-v1', 'spec': {'resources': rendered.get('resources', {})}, 'runner': rendered['_execution']},
-                prepared_run_id=run_id, trusted_handler=True)
+                prepared_run_id=run_id, trusted_handler=True, planning=original.get('planning'))
 
     def validate(self, run_id, local_only=False):
         run = self.jobs.history.get(run_id)
@@ -626,9 +647,11 @@ class ApplicationService:
             return {'ok': True, 'status': 'pending'}
         log = rules['log'].replace('{input_stem}', Path(plugin['request']['input_name'] or '').stem)
         relative_path(log)
+        budget = plugin.get('validation_budget') or {'max_log_bytes': 2097152, 'success_tail_chars': 8192}
+        maximum = budget['max_log_bytes']
         if not local_only:
             synced = self.jobs.job_sync(run_id, mode='filtered', includes=[log], stable_only=True,
-                max_file_bytes=2097152, max_total_bytes=2097152)
+                max_file_bytes=maximum, max_total_bytes=maximum)
             if not synced.get('ok') or not synced.get('final'):
                 return {'ok': False, 'status': 'pending', 'sync': synced}
             run = synced['run']
@@ -639,14 +662,30 @@ class ApplicationService:
         local = Path(run['output_dir']) / log
         if local.is_symlink() or any(p.is_symlink() for p in local.parents) or not local.is_file():
             raise ValueError('unsafe application log path')
+        import codecs
+        decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        checksum = hashlib.sha256()
+        tail, overlap = '', ''
+        failed = False
+        size = 0
         with local.open('rb') as stream:
-            content = stream.read(2097153)
-        if len(content) > 2097152:
-            raise ValueError('application log exceeds validation budget')
-        if hashlib.sha256(content).hexdigest() != item['sha256']: raise ValueError('application log checksum mismatch')
-        text = content.decode(errors='replace')
-        status = 'failed' if run['state'] != 'succeeded' or rules['failure_marker'] in text else (
-            'passed' if rules['success_marker'] in text[-8192:] else 'pending')
+            while True:
+                chunk = stream.read(65536)
+                size += len(chunk)
+                if size > maximum:
+                    raise ValueError(f'application log exceeds validation.max_log_bytes={maximum}')
+                checksum.update(chunk)
+                text = decoder.decode(chunk, final=not chunk)
+                window = overlap + text
+                failed = failed or rules['failure_marker'] in window
+                overlap = window[-len(rules['failure_marker']):]
+                tail = (tail + text)[-budget['success_tail_chars']:]
+                if not chunk:
+                    break
+        if checksum.hexdigest() != item['sha256']:
+            raise ValueError('application log checksum mismatch')
+        status = 'failed' if run['state'] != 'succeeded' or failed else (
+            'passed' if rules['success_marker'] in tail else 'pending')
         evidence = {'status': status, 'run_id': run_id, 'checked_at': now(), 'parameters': plugin['parameters'],
             'cluster_settings': plugin['cluster_settings'], 'scheduler_state': run['state'],
             'log': item, 'scope': 'Registered termination markers only, not scientific correctness.'}

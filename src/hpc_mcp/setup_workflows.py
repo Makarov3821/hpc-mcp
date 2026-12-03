@@ -110,7 +110,13 @@ class SetupWorkflowService(SetupFlowService):
                     raise ValueError(str(exc)) from exc
                 options = payload.get('probe_options', {})
                 self.keys(options, (), ('paths', 'module_avail', 'max_module_bytes', 'timeout', 'queue_details', 'max_probe_age_seconds'))
-                age = options.get('max_probe_age_seconds', 3600)
+                from .preferences import effective
+                config, sources = effective(self.jobs.config_path, name)
+                probe = {k: v for k, v in config['probe'].items() if k != 'max_paths'}
+                if 'probe.timeout' not in sources:
+                    probe['timeout'] = settings.get('command_timeout', probe['timeout'])
+                options = {**probe, **options}
+                age = options['max_probe_age_seconds']
                 if type(age) is not int or not 30 <= age <= 86400: raise ValueError('max_probe_age_seconds must be 30..86400')
                 for field in ('module_avail', 'queue_details'):
                     if field in options and type(options[field]) is not bool: raise ValueError(field + ' must be boolean')
@@ -123,15 +129,17 @@ class SetupWorkflowService(SetupFlowService):
                 self._stage(record, ('awaiting_source',))
                 self.keys(payload, ('application', 'source_paths'))
                 self.apps.name(payload['application'])
+                from .preferences import effective
+                setup = effective(self.jobs.config_path)[0]['setup']
                 paths = payload['source_paths']
-                if not isinstance(paths, list) or not 1 <= len(paths) <= 32 or any(not isinstance(p,str) for p in paths): raise ValueError('source_paths requires 1..32 explicit files')
+                if not isinstance(paths, list) or not 1 <= len(paths) <= setup['source_files'] or any(not isinstance(p,str) for p in paths): raise ValueError('source_paths exceeds setup.source_files or lacks explicit files')
                 names = set(); sources = []; total = 0
                 for supplied in paths:
                     path = Path(supplied).expanduser()
                     if path.is_symlink() or not path.is_file(): raise ValueError('source must be a regular file')
                     if path.name in names: raise ValueError('source basenames must be unique')
                     names.add(path.name); total += path.stat().st_size
-                    if total > 2097152: raise ValueError('sources exceed 2 MiB')
+                    if total > setup['source_bytes']: raise ValueError('sources exceed setup.source_bytes')
                     import hashlib
                     sources.append({'source': str(path.resolve()), 'path': path.name, 'size': path.stat().st_size,
                                     'sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
@@ -198,7 +206,7 @@ class SetupWorkflowService(SetupFlowService):
                 business['stage'] = 'awaiting_adaptation'
             elif action == 'cluster_probe':
                 settings = business['settings']; options = dict(business['probe_options']); options.pop('max_probe_age_seconds',None)
-                report = ClusterProbe(self.service, OnboardingStore(self.history)).probe(settings['ssh_host'],
+                report = ClusterProbe(self.service, OnboardingStore(self.history), self.jobs.config_path).probe(settings['ssh_host'],
                     scheduler=settings.get('scheduler'), work_root=settings.get('work_root'), **options)
                 needs = list(report.get('needs', []))
                 if not report['ok']: needs.append('ssh_or_environment')

@@ -110,7 +110,7 @@ def materialize(service, value, task_id, handoffs, limit):
                     original.get('output_mode', 'filtered'), original.get('output_exclude'), [], original.get('max_input_bytes'),
                     input_files=[e['path'] for e in original['manifest']] + [t for _, t, _ in handoffs],
                     template_context=template, application_context=deepcopy(original.get('application')),
-                    generation_context=deepcopy(original.get('generation')))
+                    generation_context=deepcopy(original.get('generation')), planning=original.get('planning'))
             derived = jobs.history.update(result['run']['run_id'], 'dependency_snapshot_created',
                 input_dir=original['input_dir'], project_root=original.get('project_root'),
                 profile=original.get('profile'), dependency_materialization=materialization,
@@ -139,7 +139,8 @@ def advance(service, value, limits, budget_override):
     rotated = queried[cursor:] + queried[:cursor]
     selected = rotated[:limits.max_status_jobs]
     value['query_cursor'] = cursor + len(selected)
-    settings = MonitorSettings(max_status_commands_per_cycle=max_commands, max_jobs_per_cycle=limits.max_status_jobs)
+    settings = MonitorSettings(max_status_commands_per_cycle=max_commands, max_jobs_per_cycle=limits.max_status_jobs,
+                               **value['plan'].get('query_settings', {}))
     observations, used = query_runs(jobs, selected, settings)
     value['submission_times'] = [t for t in value['submission_times'] if t > service.clock() - 60]
     fresh_terminal = {rid for rid, result in observations.items() if result.get('ok') and result.get('run', {}).get('state') in TERMINAL}

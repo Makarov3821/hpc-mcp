@@ -19,7 +19,7 @@ class RuntimeIdentity:
 
     def set_profile(self, configured=None, source=None):
         source = source or ('default' if configured is None else 'api')
-        if source not in ('default', 'argument', 'api') \
+        if source not in ('default', 'argument', 'api', 'config') \
                 or (source == 'default') != (configured is None):
             raise ValueError('invalid tool profile source')
         effective = validate_profile(DEFAULT_TOOL_PROFILE if configured is None else configured)

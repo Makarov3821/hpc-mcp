@@ -55,13 +55,25 @@ def line_value(value, label):
     return value
 
 
-def script_generate(scheduler: str, spec: dict) -> dict:
+def script_generate(scheduler: str, spec: dict, config_path=None, cluster=None) -> dict:
     """Return a script and effective settings without reading or writing input files."""
     if scheduler not in ("lsf", "slurm"):
         raise ValueError("scheduler must be lsf or slurm")
     allowed = {"command", "resources", "environment", "init_scripts", "setup_steps", "stdin", "stdout", "stderr", "output_directories", "launcher", "container", "scratch", "remote_dependencies"}
     if not isinstance(spec, dict) or set(spec) - allowed:
         raise ValueError("unknown script spec settings")
+    from .preferences import effective
+    policy = effective(config_path, cluster)[0]['scripts']
+    spec = dict(spec)
+    if isinstance(spec.get('container'), dict):
+        container = {'runtime': policy['container_runtime'], **spec['container']}
+        if isinstance(container.get('binds'), list):
+            container['binds'] = [{'read_only': policy['bind_read_only'], **bind} if isinstance(bind, dict)
+                                  else bind for bind in container['binds']]
+        spec['container'] = container
+    if isinstance(spec.get('scratch'), dict):
+        spec['scratch'] = {'cleanup': policy['scratch_cleanup'], 'environment_variable': policy['scratch_variable'],
+                           **spec['scratch']}
     command = spec.get("command")
     if not isinstance(command, list) or not command:
         raise ValueError("command must be a nonempty argv list")
@@ -70,7 +82,7 @@ def script_generate(scheduler: str, spec: dict) -> dict:
     if not isinstance(spec.get("resources", {}), dict):
         raise ValueError("resources must be an object")
     try:
-        resources = Resources(**spec.get("resources", {}))
+        resources = Resources(**{**policy["resources"], **spec.get("resources", {})})
     except TypeError as exc:
         raise ValueError(str(exc)) from exc
     if resources.memory_scope not in (None, "job", "per_node", "per_cpu", "lsf_reservation"):
@@ -165,7 +177,7 @@ def script_generate(scheduler: str, spec: dict) -> dict:
             raise ValueError("invalid environment variable name")
         exports.append(f"export {name}={shlex.quote(line_value(value, 'environment value'))}")
     from .environment_setup import render_setup
-    ordered_setup, step_environment = render_setup(spec.get('setup_steps', []))
+    ordered_setup, step_environment = render_setup(spec.get('setup_steps', []), policy['max_setup_steps'], policy['modules_per_step'])
     if ordered_setup and (spec.get('init_scripts') or environment):
         raise ValueError('setup_steps cannot be combined with init_scripts or environment; express the complete order as steps')
     omp = step_environment.get("OMP_NUM_THREADS", environment.get("OMP_NUM_THREADS"))

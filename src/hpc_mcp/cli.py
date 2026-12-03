@@ -16,6 +16,8 @@ def main():
 
 
 def _main():
+    from . import call_defaults, preferences
+    from .installation_guard import default_config_name
     from .config import ConfigManager, load_config
     from .service import ClusterService
     from .runtime_info import RuntimeIdentity
@@ -23,7 +25,7 @@ def _main():
     parser = argparse.ArgumentParser(description="Inspect LSF/Slurm clusters over SSH",
                                      allow_abbrev=False)
     parser.add_argument('--version', action='version', version=runtime.display(runtime.startup))
-    parser.add_argument("--config", default=os.environ.get("HPC_MCP_CONFIG", "clusters.toml"))
+    parser.add_argument("--config", default=os.environ.get("HPC_MCP_CONFIG", default_config_name(Path.cwd())))
     parser.add_argument("--state-dir", default=os.environ.get("HPC_MCP_STATE", ".hpc-mcp"))
     parser.add_argument('--approval-policy', default=os.environ.get('HPC_MCP_APPROVAL_POLICY'),
                         help='External Ed25519 public-key policy; requires protected service startup')
@@ -98,7 +100,7 @@ def _main():
     probe.add_argument('--max-module-bytes', type=int, default=32768)
     probe.add_argument('--timeout', type=int, default=30)
     probe.add_argument('--cluster')
-    probe.add_argument('--queue-details', action='store_true')
+    probe.add_argument('--queue-details', action=argparse.BooleanOptionalAction)
     sub.add_parser('onboarding-report').add_argument('report_id')
     legacy_actions = ('profile-draft', 'profile-confirm', 'profile-plan', 'profile-validate')
     for action in legacy_actions:
@@ -194,7 +196,7 @@ def _main():
     generated.add_argument("--output", action="append", required=True)
     generated.add_argument("--project-root")
     generated.add_argument("--input-file", action="append")
-    generated.add_argument("--script-name", default="hpc-mcp-job.sh")
+    generated.add_argument("--script-name")
     generated.add_argument("--output-exclude", action="append")
     generated.add_argument("--input-exclude", action="append")
     generated.add_argument("--max-input-bytes", type=int)
@@ -339,7 +341,7 @@ def _main():
     batch_status = sub.add_parser('batch-status')
     batch_status.add_argument('batch_id'); batch_status.add_argument('--limit', type=int, default=50)
     batch_status.add_argument('--offset', type=int, default=0)
-    batch_status.add_argument('--include-completed', action='store_true')
+    batch_status.add_argument('--include-completed', action=argparse.BooleanOptionalAction)
     sub.add_parser('batch-pause').add_argument('batch_id')
     batch_resume = sub.add_parser('batch-resume')
     batch_resume.add_argument('batch_id'); batch_resume.add_argument('--task-ids', nargs='+')
@@ -382,12 +384,32 @@ def _main():
             retention_command.add_argument('--confirmation-note')
     finalize = sub.add_parser('retention-finalize')
     finalize.add_argument('--run-ids', nargs='+', required=True)
+    check = sub.add_parser('config-check', help='Validate config.toml and show resolved defaults')
+    check.add_argument('--cluster')
+    sub.add_parser('config-template', help='Print an editable template with built-in defaults')
+    for name, command in sub.choices.items():
+        tool = call_defaults.CLI_NAMES.get(name, name.replace('-', '_'))
+        if tool in call_defaults.CALLS:
+            command.set_defaults(**dict.fromkeys(call_defaults.CALLS[tool]))
     args, unknown = parser.parse_known_args()
     if args.approval_policy:
         os.environ['HPC_MCP_APPROVAL_POLICY'] = str(Path(args.approval_policy).expanduser().resolve())
     if unknown and args.action not in legacy_actions:
         parser.error('unrecognized arguments: ' + ' '.join(unknown))
     try:
+        if args.action == 'config-template':
+            print(preferences.template(), end='')
+            return
+        if args.action == 'config-check':
+            clusters = load_config(args.config)
+            if args.cluster is not None and args.cluster not in clusters:
+                raise ValueError(f'unknown cluster: {args.cluster}')
+            policy, sources = preferences.effective(args.config, args.cluster)
+            print(json.dumps({'ok': True, 'config_path': str(Path(args.config).resolve()),
+                              'defaults': policy, 'sources': sources}, ensure_ascii=False, indent=2))
+            return
+        tool = call_defaults.CLI_NAMES.get(args.action, args.action.replace('-', '_'))
+        call_defaults.apply(tool, vars(args), args.config)
         if args.action == 'version':
             value = runtime.describe()
             print(json.dumps(value, ensure_ascii=False, indent=2) if args.json else value['display'])
@@ -440,7 +462,7 @@ def _main():
         if args.action.startswith('approval-'):
             from .history import History
             from .approvals import register
-            history = History(args.state_dir)
+            history = History(args.state_dir, args.config)
             if args.action == 'approval-status':
                 data = {'ok': True, 'approval': history.approvals.describe()}
             elif args.action == 'approval-request':
@@ -452,7 +474,7 @@ def _main():
             return
         if args.action.startswith('history-'):
             from .history import History
-            history = History(args.state_dir)
+            history = History(args.state_dir, args.config)
             if args.action == 'history-events':
                 data = history.event_page(args.run_id, args.after_id, args.limit)
             elif args.action == 'history-event-detail':
@@ -518,7 +540,7 @@ def _main():
             from .setup_workflows import SetupWorkflowService
             clusters = load_config(args.config) if Path(args.config).exists() else {}
             jobs = JobService(clusters, args.state_dir, config_path=args.config)
-            flows = SetupWorkflowService(jobs, ClusterService(clusters), ConfigManager(args.config, clusters))
+            flows = SetupWorkflowService(jobs, ClusterService(clusters, config_path=args.config), ConfigManager(args.config, clusters))
             action = args.action.removeprefix('setup-flow-')
             if action == 'create': data = flows.create(args.kind, args.request_key, args.label)
             elif action == 'list': data = flows.list(args.limit, args.offset)
@@ -536,7 +558,7 @@ def _main():
             raise ValueError('legacy application profile requires migration; use application-install/review-request/review-submit/activate/prepare')
         if args.action.startswith('handler-runner-'):
             from .handler_runner import HandlerRunner
-            runner = HandlerRunner(args.state_dir)
+            runner = HandlerRunner(args.state_dir, args.config)
             data = runner.describe(args.probe) if args.action == 'handler-runner-status' else runner.configure(
                 json.loads(Path(args.settings_file).read_text()), args.confirmation_note)
             print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -569,13 +591,13 @@ def _main():
             from .profiles import ProfileService
             from .jobs import JobService
             clusters = load_config(args.config) if Path(args.config).exists() else {}
-            data = ProfileService(ClusterService(clusters), JobService(clusters, args.state_dir, config_path=args.config)).inspect(
+            data = ProfileService(ClusterService(clusters, config_path=args.config), JobService(clusters, args.state_dir, config_path=args.config)).inspect(
                 args.script_path, args.cluster, args.max_bytes)
             print(json.dumps(data, ensure_ascii=False, indent=2))
             return
         if args.action == "gaussian-inspect":
             from .gaussian import gaussian_inspect
-            print(json.dumps(gaussian_inspect(args.input_file), ensure_ascii=False, indent=2))
+            print(json.dumps(gaussian_inspect(args.input_file, preferences.effective(args.config)[0]['inspection']['gaussian_card_bytes']), ensure_ascii=False, indent=2))
             return
         if args.action == 'upgrade-report':
             from .upgrade_report import report
@@ -596,7 +618,7 @@ def _main():
             return
         if args.action == "script-generate":
             from .scripts import script_generate
-            data = script_generate(args.scheduler, json.loads(Path(args.spec_file).expanduser().read_text()))
+            data = script_generate(args.scheduler, json.loads(Path(args.spec_file).expanduser().read_text()), args.config)
             print(json.dumps(data, ensure_ascii=False, indent=2))
             return
         onboarding = args.action.startswith('profile-') or args.action in ('cluster-probe', 'onboarding-report')
@@ -605,7 +627,7 @@ def _main():
             and not Path(args.config).exists() \
             else load_config(args.config)
         config = ConfigManager(args.config, clusters)
-        service = ClusterService(clusters)
+        service = ClusterService(clusters, config_path=args.config)
         if scheduling:
             from .jobs import JobService
             from .workflow import WorkflowService
@@ -657,8 +679,11 @@ def _main():
         if args.action == "serve":
             from .jobs import JobService
             from .server import create_server
-            runtime.set_profile(args.tool_profile,
-                                source='argument' if args.tool_profile is not None else 'default')
+            source = 'argument' if args.tool_profile is not None else 'default'
+            policy, sources = preferences.effective(args.config)
+            if args.tool_profile is None and 'server.tool_profile' in sources:
+                args.tool_profile, source = policy['server']['tool_profile'], 'config'
+            runtime.set_profile(args.tool_profile, source=source)
             create_server(service, JobService(service.clusters, args.state_dir, config_path=args.config),
                 config, tool_profile=args.tool_profile, runtime_identity=runtime).run(transport="stdio")
             return
@@ -747,7 +772,7 @@ def _main():
             elif args.action == "history":
                 data = jobs.job_list(args.cluster, args.limit, args.offset)
             elif args.action == "get":
-                data = jobs.job_get(args.run_id)
+                data = jobs.job_get(args.run_id, event_limit=args.event_limit)
             elif args.action == "logs":
                 data = jobs.job_logs(args.run_id, args.stream, args.lines)
             else:

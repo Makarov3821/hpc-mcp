@@ -37,7 +37,9 @@ def build():
             constants = {n.targets[0].id: ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
                          and isinstance(n.targets[0], ast.Name) and n.targets[0].id == 'G16_VERSIONS'}
             header += 'G16_VERSIONS = ' + repr(constants['G16_VERSIONS']) + '\n\n'
-            function = source_function(text, 'generate_bsub_content')
+            function = source_function(text, 'generate_bsub_content').replace(
+                'content.append("export GAUSS_SCRDIR=/scratch/scr/$USER/$LSB_JOBID")',
+                'content.append(f"export GAUSS_SCRDIR={args.scratch_root}/$USER/$LSB_JOBID")')
             wrapper = '''
 def handle(request):
     p = request['parameters']
@@ -50,13 +52,15 @@ def handle(request):
         raise ValueError('original local scratch export cannot represent spaces')
     stem = Path(name).stem
     args = SimpleNamespace(queue=p['queue'], nproc=p['cpus'], exclusive=p['exclusive'],
-        node=p['node'] or None, exclude_nodes=p['exclude_nodes'].split(',') if p['exclude_nodes'] else None)
+        scratch_root=p['scratch_root'], node=p['node'] or None, exclude_nodes=p['exclude_nodes'].split(',') if p['exclude_nodes'] else None)
     script = generate_bsub_content(stem, args, Path(request['remote_dir']) / name,
-        G16_VERSIONS[p['version']], local_scratch=p['local_scratch'], keep_scratch=p['keep_scratch'])
+        p['g16_root'] or G16_VERSIONS[p['version']], local_scratch=p['local_scratch'], keep_scratch=p['keep_scratch'])
     return {'script': script, 'input_files': [name] + p['dependencies'],
         'outputs': [stem + '.log', stem + '.chk'], 'resources': {'queue': p['queue'], 'cpus': p['cpus']}}
 '''
-            props = {'queue': prop('string', 'Gaussian', pattern='[A-Za-z0-9_.-]+'),
+            props = {'g16_root': prop('string', '', pattern='(?:/[A-Za-z0-9_./-]+)?'),
+                'scratch_root': prop('string', '/scratch/scr', pattern='/[A-Za-z0-9_./-]+'),
+                'queue': prop('string', 'Gaussian', pattern='[A-Za-z0-9_.-]+'),
                 'cpus': prop('integer', 28, minimum=1), 'version': prop('string', 'AVX2', enum=list(constants['G16_VERSIONS'])),
                 'exclusive': prop('boolean', False), 'node': prop('string', '', pattern='[A-Za-z0-9_.-]*'),
                 'exclude_nodes': prop('string', '', pattern='(?:[A-Za-z0-9_.-]+(?:,[A-Za-z0-9_.-]+)*)?'),
@@ -65,6 +69,13 @@ def handle(request):
             validation = {'log': '{input_stem}.log', 'success_marker': 'Normal termination of Gaussian', 'failure_marker': 'Error termination'}
         else:
             function = source_function(text, 'cr_vasp_lsf')
+            function = function.replace("if args.MPI_version == '2018':",
+                "if args.mpi_init_script:\n        line += 'source ' + args.mpi_init_script + ' >/dev/null 2>&1\\n'\n"
+                "    elif args.MPI_version == '2018':")
+            function = function.replace("if args.Queue not in ['xp40mc12']",
+                                        "if args.Queue not in args.no_avx512_queues")
+            function = function.replace('/apps/Tools/HDF5/hdf5-1.12.2/lib:', "' + args.hdf5_lib_dir + ':")
+
             wrapper = '''
 def handle(request):
     global BIN_DIR, node_cores, VASP_LSF
@@ -74,13 +85,17 @@ def handle(request):
     VASP_LSF = str(Path(request['staging_dir']) / 'vasp.lsf')
     args = SimpleNamespace(Jobname=p['job_name'], Queue=p['queue'], Node_Number=p['nodes'],
         MPI_version=p['mpi_version'], VASP_version=p['vasp_version'], Program_Type=p['program_type'],
-        optcell=p['optcell'], openmp=p['openmp'], HDF5=p['hdf5'])
+        optcell=p['optcell'], openmp=p['openmp'], HDF5=p['hdf5'], mpi_init_script=p['mpi_init_script'],
+        no_avx512_queues=p['no_avx512_queues'], hdf5_lib_dir=p['hdf5_lib_dir'])
     cr_vasp_lsf(args)
     return {'script': Path(VASP_LSF).read_text(), 'input_files': p['input_files'],
         'outputs': p['outputs'], 'resources': {'queue': p['queue'], 'cpus': p['nodes'] * node_cores,
         'nodes': p['nodes'], 'cpus_per_node': node_cores}}
 '''
-            props = {'queue': prop('string', 'xppn2', pattern='[A-Za-z0-9_.-]+'), 'job_name': prop('string','vasp',pattern='[A-Za-z0-9_.-]+'),
+            props = {'mpi_init_script': prop('string', '', pattern='(?:/[A-Za-z0-9_./-]+)?'),
+                'no_avx512_queues': prop('array', ['xp40mc12'], items={'type':'string', 'pattern':'[A-Za-z0-9_.-]+'}),
+                'hdf5_lib_dir': prop('string', '/apps/Tools/HDF5/hdf5-1.12.2/lib', pattern='/[A-Za-z0-9_./-]+'),
+                'queue': prop('string', 'xppn2', pattern='[A-Za-z0-9_.-]+'), 'job_name': prop('string','vasp',pattern='[A-Za-z0-9_.-]+'),
                 'nodes': prop('integer',4,minimum=1), 'cores_per_node': prop('integer',28,minimum=1,maximum=192),
                 'mpi_version': prop('string','2020',pattern='[A-Za-z0-9_.-]+'), 'vasp_version': prop('string','621',pattern='[0-9]+'),
                 'program_type': prop('string','std',enum=['std','gam','ncl']), 'optcell': prop('boolean',False),
@@ -94,6 +109,7 @@ def handle(request):
         manifest = {'interface_version':1,'application':app,'scheduler':'lsf','clusters':['lab'],
             'description':'Reviewed migration example, not auto-installed. Adapt site paths and cluster before use.',
             'parameters':schema(props),'dependencies':[]}
+        if app == 'vasp': manifest['input_files_parameter'] = 'input_files'
         if validation:manifest['validation']=validation
         (bundle / 'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n')
     for scheduler in ('lsf','slurm'):

@@ -13,7 +13,7 @@ class ProfileService:
     def __init__(self, service, jobs):
         self.service, self.jobs = service, jobs
         self.store = OnboardingStore(jobs.history)
-        self.probes = ClusterProbe(service, self.store)
+        self.probes = ClusterProbe(service, self.store, jobs.config_path)
         with jobs.history.connect() as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS application_profiles (
@@ -28,7 +28,7 @@ class ProfileService:
             ''')
 
     def inspect(self, script_path, cluster=None, max_bytes=262144):
-        report = ScriptInspector(self.service).inspect(script_path, cluster, max_bytes)
+        report = ScriptInspector(self.service, self.jobs.config_path).inspect(script_path, cluster, max_bytes)
         return self.store.save('script', report)
 
     def _read(self, profile_id):

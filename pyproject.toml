@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hpc-mcp"
-version = "0.1.1"
+version = "0.1.2"
 description = "SSH-based LSF and Slurm cluster inspection and batch job management"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["tomlkit>=0.13,<1"]
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]
 

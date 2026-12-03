@@ -132,7 +132,10 @@ class Runner:
         acceptance_verify(self, evidence, expected)
         self.stage('verified', verified=True)
 
-    def execute(self, action='apply', timeout=300, reserve=64 * 1024 * 1024):
+    def execute(self, action='apply', timeout=None, reserve=None):
+        budgets = self.plan.get('budgets', {})
+        timeout = budgets.get('wait_seconds', 300) if timeout is None else timeout
+        reserve = budgets.get('reserve_bytes', 64 * 1024**2) if reserve is None else reserve
         import fcntl
         from .installation_guard import _open, _lock
         lock = _open(self.root / 'executor.lock')
@@ -225,7 +228,7 @@ class Runner:
                     preflight(self.plan, allowed_heads=[self.plan['target_commit']])
                     self.run([self.plan['python']['path'], '-I', '-m', 'pip', 'install', '--upgrade', '-c',
                         str(Path(self.plan['installation']) / 'requirements-mcp.lock'), '-e',
-                        self.plan['installation'] + '[mcp]'], 'installing_dependencies', timeout=900)
+                        self.plan['installation'] + '[mcp]'], 'installing_dependencies', timeout=budgets.get('install_seconds', 900))
                     self.stage('dependencies_installed')
                     self.verify(evidence, self.plan['target_commit'])
                     self.value['outcome'] = 'installed'
@@ -268,10 +271,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=['apply', 'resume', 'rollback', 'abort', 'status'])
     parser.add_argument('--transaction', required=True)
-    parser.add_argument('--wait-seconds', type=int, default=300)
+    parser.add_argument('--wait-seconds', type=int)
     args = parser.parse_args()
     try:
-        if not 0 <= args.wait_seconds <= 86400:
+        if args.wait_seconds is not None and not 0 <= args.wait_seconds <= 86400:
             raise UpgradeError('invalid_wait', 'wait-seconds must be between 0 and 86400.')
         runner = Runner(args.transaction)
         result = runner.summary() if args.action == 'status' else runner.execute(

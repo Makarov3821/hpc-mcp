@@ -38,7 +38,7 @@ def directory(path):
         os.close(fd)
 
 
-def tree(path):
+def tree(path, max_entries=50000):
     """Fingerprint names/inodes/metadata without reading cache contents or following links."""
     path = Path(path)
     entries, size = [], 0
@@ -52,8 +52,8 @@ def tree(path):
                 raise ValueError('cleanup refuses filesystem mount boundaries')
             entries.append([name, meta.st_dev, meta.st_ino, meta.st_mode,
                             meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns])
-            if len(entries) > 50000:
-                raise ValueError('cleanup tree exceeds 50000 entries')
+            if len(entries) > max_entries:
+                raise ValueError(f'cleanup tree exceeds maintenance.max_tree_entries={max_entries}')
             if stat.S_ISREG(meta.st_mode):
                 size += meta.st_size
         add('.', info)
@@ -198,11 +198,14 @@ class MaintenanceService:
         return rows[:request['limit']], request['offset'] + request['limit'] if len(rows) > request['limit'] else None
 
     def preview(self, kind, request):
+        from .preferences import effective
+        settings = effective(self.jobs.config_path, request['cluster'])[0]['maintenance']
         started = time.time()
         plan = {'version': 1, 'kind': kind, 'subject': request['cluster'] or 'local-cache',
             'state_dir': str(self.history.root), 'config_path': str(self.jobs.config_path) if self.jobs.config_path else None,
             'request': request, 'cutoff': int(started - request['older_than_seconds']),
-            'expires_at': started + TTL_SECONDS, 'candidates': []}
+            'max_tree_entries': settings['max_tree_entries'],
+            'expires_at': started + settings['plan_ttl_seconds'], 'candidates': []}
         skipped, omitted_blobs = [], 0
         if kind == 'cluster_work_cleanup':
             self.jobs.refresh_clusters()
@@ -219,7 +222,7 @@ class MaintenanceService:
                 request['max_input_cache_bytes'] if request['max_input_cache_bytes'] is not None else 2 ** 60)
             omitted_blobs = max(0, len(preview['candidates']) - request['limit'])
             for item in preview['candidates'][:request['limit']]:
-                plan['candidates'].append({'category': 'input_cache', 'path': item['path'], **tree(item['path'])})
+                plan['candidates'].append({'category': 'input_cache', 'path': item['path'], **tree(item['path'], plan['max_tree_entries'])})
         runs, next_offset = self.runs(request)
         for original in runs:
             rid = original['run_id']
@@ -260,13 +263,13 @@ class MaintenanceService:
                         run = self.history.get(rid)
                         eligible(self.jobs, run, request['include_failed'])
                         for candidate in previews:
-                            info = tree(candidate['path'])
+                            info = tree(candidate['path'], plan['max_tree_entries'])
                             if info['newest_mtime'] <= started - request['older_than_seconds']:
                                 plan['candidates'].append({**candidate, **info,
                                     'run_id': rid, 'run_facts': run_facts(run)})
             except (ValueError, OSError) as error:
                 skipped.append({'run_id': rid, 'reason': str(error)[:2000]})
-        if len(json.dumps(plan).encode()) > MAX_PLAN_BYTES:
+        if len(json.dumps(plan).encode()) > settings['plan_bytes']:
             raise ValueError('cleanup plan exceeds 4 MiB; reduce limit')
         token = digest(plan)
         self.save(token, {'plan': plan, 'state': 'preview', 'results': []})
@@ -339,7 +342,7 @@ class MaintenanceService:
             require(self.history, 'local_cache_cleanup', plan['subject'], digest(plan))
             path = Path(candidate['path'])
             try:
-                current = tree(path)
+                current = tree(path, plan.get('max_tree_entries', 50000))
             except FileNotFoundError:
                 current = None
             if current is not None:

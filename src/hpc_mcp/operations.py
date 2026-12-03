@@ -92,8 +92,10 @@ def _start(jobs, run_id, options, lease, approved_defaults):
 
 def inspect(jobs, operation_id):
     operation = operation_get(jobs.history, operation_id)
+    from .preferences import effective
+    grace = effective(jobs.config_path, operation.get("cluster", {}).get("name"))[0]["sync"]["worker_start_grace_seconds"]
     pid = operation.get("pid")
-    if not pid and operation["state"] in ("queued", "running") and (datetime.now(timezone.utc) - datetime.fromisoformat(operation["created_at"])).total_seconds() > 30:
+    if not pid and operation["state"] in ("queued", "running") and (datetime.now(timezone.utc) - datetime.fromisoformat(operation["created_at"])).total_seconds() > grace:
         operation = operation_update(jobs.history, operation_id, state="interrupted", error="worker never registered")
     if pid and operation["state"] in ("queued", "running"):
         try:

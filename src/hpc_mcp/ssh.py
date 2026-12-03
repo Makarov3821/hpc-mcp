@@ -28,16 +28,21 @@ class CommandResult:
                 "stderr": self.stderr[-4000:], "stdout": self.stdout[-4000:]}
 
 
-def ssh_options(cluster: Cluster) -> list[str]:
+def ssh_options(cluster: Cluster, config_path=None) -> list[str]:
+    from .preferences import effective
+    policy = effective(config_path, cluster.name)[0]['ssh']
     return [
         "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
         "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
-        "-o", "ConnectionAttempts=1", "-o", f"ConnectTimeout={cluster.connect_timeout}",
-        "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
+        "-o", f"ConnectionAttempts={policy['connection_attempts']}", "-o", f"ConnectTimeout={cluster.connect_timeout}",
+        "-o", f"ServerAliveInterval={policy['server_alive_interval']}", "-o", f"ServerAliveCountMax={policy['server_alive_count_max']}",
     ]
 
 
 class SSHTransport:
+    def __init__(self, config_path=None):
+        self.config_path = config_path
+
     @staticmethod
     def _capture(argv, script, timeout, limit):
         """Drain bounded pipes while writing stdin; never spool remote output to disk."""
@@ -119,7 +124,7 @@ class SSHTransport:
             f"printf '%s\\n' {begin}\n( set -e\n{command}\n)\n"
             f"hpc_mcp_rc=$?\nprintf '%s\\n' {end}\nexit \"$hpc_mcp_rc\"\n"
         )
-        argv = ["ssh", "-T", *ssh_options(cluster), cluster.ssh_host, "bash -s"]
+        argv = ["ssh", "-T", *ssh_options(cluster, self.config_path), cluster.ssh_host, "bash -s"]
         try:
             code, stdout, stderr, failure = self._capture(
                 argv, script.encode(), cluster.command_timeout, cluster.ssh_output_limit)

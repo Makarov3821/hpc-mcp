@@ -1,5 +1,6 @@
 """Shared remote retention claims, with explicit release and host-conflict protection."""
 
+from .preferences import effective
 import base64
 from contextlib import contextmanager, ExitStack, nullcontext
 import json
@@ -20,12 +21,15 @@ def registration_facts(run):
 
 
 class RemoteRegistry:
-    def __init__(self, transport):
+    def __init__(self, transport, config_path=None):
+        self.config_path = config_path
         self.transport = transport
 
     def call(self, cluster, action, **values):
         source = Path(__file__).with_name('registry_remote.py').read_text()
-        request = {'root': cluster.work_root, 'action': action, **values}
+        policy = effective(self.config_path, cluster.name)[0]['retention']
+        request = {'root': cluster.work_root, 'action': action, 'max_run_ids': policy['max_run_ids'],
+                   'holders_per_task': policy['holders_per_task'], **values}
         encoded = base64.b64encode(json.dumps(request).encode()).decode()
         result = self.transport.run(cluster,
             'python3 -c ' + shlex.quote(source) + ' ' + shlex.quote(encoded))
@@ -51,7 +55,7 @@ class RemoteRegistry:
 class RetentionService:
     def __init__(self, jobs):
         self.jobs, self.history = jobs, jobs.history
-        self.remote = RemoteRegistry(jobs.transport)
+        self.remote = RemoteRegistry(jobs.transport, jobs.config_path)
         with self.history.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS retention_client (id INTEGER PRIMARY KEY, value TEXT NOT NULL)')
             db.execute('INSERT OR IGNORE INTO retention_client VALUES (1,?)', (uuid.uuid4().hex,))
@@ -80,11 +84,12 @@ class RetentionService:
                 locks.enter_context(self.history.lock(rid))
             yield
 
-    def ids(self, run_ids):
-        if (not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 500
+    def ids(self, run_ids, cluster=None):
+        maximum = effective(self.jobs.config_path, cluster)[0]['retention']['max_run_ids']
+        if (not isinstance(run_ids, list) or not 1 <= len(run_ids) <= maximum
                 or any(not isinstance(r, str) or not re.fullmatch('r_[a-f0-9]{32}', r) for r in run_ids)
                 or len(set(run_ids)) != len(run_ids)):
-            raise ValueError('1..500 unique explicit run IDs required')
+            raise ValueError(f'1..{maximum} unique explicit run IDs required')
         return run_ids
 
     def probe(self, cluster, initialize=True):
@@ -110,7 +115,7 @@ class RetentionService:
         return value
 
     def status(self, cluster, run_ids):
-        return self.remote.call(self.cluster(cluster), 'status', run_ids=self.ids(run_ids), initialize=False)
+        return self.remote.call(self.cluster(cluster), 'status', run_ids=self.ids(run_ids, cluster), initialize=False)
 
     def observe(self, run):
         try:
@@ -126,7 +131,7 @@ class RetentionService:
     def hold(self, cluster, run_ids, holder, reason):
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 2000:
             raise ValueError('nonempty retention reason required (max 2000 characters)')
-        self.ids(run_ids)
+        self.ids(run_ids, cluster)
         with self.local_locks(run_ids):
             return self.hold_locked(cluster, run_ids, holder, reason)
 
@@ -278,7 +283,7 @@ class RetentionService:
                 'cluster_config': self.cluster(cluster).__dict__, 'workspace_id': status['workspace_id'],
                 'holder': identity, 'run_ids': run_ids, 'reason': reason,
                 'revisions': {t['run_id']: t['revision'] for t in status['tasks']},
-                'expires_at': time.time() + 3600}
+                'expires_at': time.time() + effective(self.jobs.config_path, cluster)[0]['retention']['plan_ttl_seconds']}
             token = digest(plan)
             with self.history.connect() as db:
                 db.execute('INSERT OR REPLACE INTO retention_plans VALUES (?,?)', (token, json.dumps(plan)))
@@ -320,7 +325,7 @@ class RetentionService:
                 raise ValueError('reconcile must run on the original owner host')
             plan = {'action': 'cluster_registry_reconcile', 'cluster': cluster,
                 'cluster_config': self.cluster(cluster).__dict__, 'workspace_id': status['workspace_id'],
-                'conflicts': status['conflicts'], 'expires_at': time.time() + 3600}
+                'conflicts': status['conflicts'], 'expires_at': time.time() + effective(self.jobs.config_path, cluster)[0]['retention']['plan_ttl_seconds']}
             token = digest(plan)
             with self.history.connect() as db:
                 db.execute('INSERT OR REPLACE INTO retention_plans VALUES (?,?)', (token, json.dumps(plan)))

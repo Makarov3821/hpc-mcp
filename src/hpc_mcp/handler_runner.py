@@ -30,6 +30,7 @@ class RunnerSettings:
     mode: str = 'isolated'
     memory_bytes: int = 256 * 1024 ** 2
     staging_bytes: int = 64 * 1024 ** 2
+    max_snapshot_entries: int = 8192
     input_bytes: int = 64 * 1024 ** 2
     dependency_bytes: int = 32 * 1024 ** 2
     timeout_seconds: int = 30
@@ -39,7 +40,7 @@ class RunnerSettings:
         if self.mode not in ('isolated', 'trusted'):
             raise ValueError('runner mode must be isolated or explicitly trusted')
         for key, low, high in [('memory_bytes', 32 * 1024 ** 2, 4 * 1024 ** 3),
-                ('staging_bytes', 4096, 1024 ** 3), ('input_bytes', 1, 1024 ** 3),
+                ('max_snapshot_entries', 1, 1000000), ('staging_bytes', 4096, 1024 ** 3), ('input_bytes', 1, 1024 ** 3),
                 ('dependency_bytes', 1, 256 * 1024 ** 2), ('timeout_seconds', 1, 60),
                 ('max_output_bytes', 1024, 1048576)]:
             value = getattr(self, key)
@@ -58,7 +59,8 @@ runpy.run_path(sys.argv[2],run_name="__main__")
 
 
 class HandlerRunner:
-    def __init__(self, state_dir):
+    def __init__(self, state_dir, config_path=None):
+        self.config_path = Path(config_path).expanduser().resolve() if config_path else None
         self.state = Path(state_dir).resolve()
         self.config = self.state / 'handler-runner.json'
 
@@ -68,6 +70,10 @@ class HandlerRunner:
         values = json.loads(self.config.read_text()) if self.config.exists() else {}
         if not isinstance(values, dict) or set(values) - set(RunnerSettings.__dataclass_fields__):
             raise ValueError('unknown runner configuration key')
+        if self.config_path:
+            from .preferences import effective
+            config, sources = effective(self.config_path)
+            values.update({k: v for k, v in config['runner'].items() if 'runner.' + k in sources})
         return RunnerSettings(**values)
 
     def configure(self, settings, confirmation_note):
@@ -190,19 +196,22 @@ class HandlerRunner:
         return result
 
     @staticmethod
-    def _copy(source, target, limit, excludes=(), hidden=()):
+    def _copy(source, target, limit, excludes=(), hidden=(), max_entries=8192, selected=None):
         """Snapshot using directory fds so source symlink swaps cannot escape selection."""
         total = 0; entries = 0
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         def visit(fd, dst, relative=''):
             nonlocal total, entries
             info = os.fstat(fd); entries += 1
-            if entries > 8192:
-                raise RunnerError('application_input_limit', 'Snapshot exceeds 8192 entries.')
+            if entries > max_entries:
+                raise RunnerError('application_input_limit', f'Snapshot exceeds runner.max_snapshot_entries={max_entries}.')
             if stat.S_ISDIR(info.st_mode):
                 dst.mkdir(parents=True)
                 for name in sorted(os.listdir(fd)):
                     child = relative + '/' + name if relative else name
+                    if selected is not None and child not in selected and not any(
+                            p.startswith(child + '/') for p in selected):
+                        continue
                     if any(fnmatch.fnmatch(child, p) or fnmatch.fnmatch(name, p) for p in excludes):
                         continue
                     if any(source / child == p for p in hidden):
@@ -255,7 +264,8 @@ class HandlerRunner:
             source = source.parent if spec.submodule_search_locations else source
             with tempfile.TemporaryDirectory(prefix='hpc-dependency-') as tmp:
                 target = Path(tmp) / (name if source.is_dir() else source.name)
-                self._copy(source, target, settings.dependency_bytes - copied_bytes, ('__pycache__', '*.pyc'))
+                self._copy(source, target, settings.dependency_bytes - copied_bytes, ('__pycache__', '*.pyc'),
+                           max_entries=settings.max_snapshot_entries)
                 paths = sorted(target.rglob('*')) if target.is_dir() else [target]
                 hashed = hashlib.sha256()
                 for item in paths:
@@ -293,7 +303,10 @@ class HandlerRunner:
                         raise RunnerError('application_isolation_unavailable', 'Sandbox capability probe failed; no trusted fallback.', diagnostic=available.get('diagnostic'))
                     self._filter(rules)
                     plugin = workspace / 'plugin'
-                    self._copy(path, plugin, 2 * 1024 ** 2, ('record.json',))
+                    from .preferences import effective
+                    setup = effective(self.config_path)[0]['setup']
+                    self._copy(path, plugin, setup['plugin_bytes'], ('record.json',),
+                               max_entries=settings.max_snapshot_entries)
                     if expected_files is not None:
                         from .jobs import file_manifest
                         actual = [f for f in file_manifest(plugin) if f['path'] != 'record.json']
@@ -314,9 +327,19 @@ class HandlerRunner:
                         if any(source.is_relative_to(p) or p.is_relative_to(source) for p in protected):
                             raise ValueError('handler input cannot overlap sandbox or Python runtime paths')
                         target = workspace / 'input'
+                        if source == self.config_path:
+                            raise ValueError('configuration file cannot be selected as an application input')
+                        selected = None
+                        if source.is_dir() and manifest.get('input_files_parameter'):
+                            from .jobs import relative_path
+                            key = manifest['input_files_parameter']
+                            paths = request['parameters'].get(key)
+                            if not isinstance(paths, list):
+                                raise ValueError(f'directory input requires an explicit file list in {key}')
+                            selected = {relative_path(p) for p in paths}
                         self._copy(source, target, settings.input_bytes, tuple(excludes) +
                             ('.ssh', '.aws', '.codex', '.agents', '.git', 'clusters.toml', 'handler-runner.json'),
-                            (self.state, workspace))
+                            (self.state, workspace, self.config_path), settings.max_snapshot_entries, selected)
                         mounts.append((target, str(source)))
                     limits = {'RLIMIT_AS': settings.memory_bytes, 'RLIMIT_CPU': timeout,
                               'RLIMIT_FSIZE': max(limit, settings.staging_bytes), 'RLIMIT_NOFILE': 64,

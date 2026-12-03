@@ -138,7 +138,7 @@ def verify(runner, evidence, expected):
         def probe(step):
             output = runner.run([str(directory / 'environment/bin/python'), '-I',
                 str(Path(__file__).with_name('upgrade_probe.py')), str(directory / 'request.json'),
-                step], 'probe_' + step, timeout=120)
+                step], 'probe_' + step, timeout=plan.get('budgets', {}).get('probe_seconds', 120))
             return json.loads(output.strip().splitlines()[-1])
 
         check('cli', lambda: probe('cli'))
@@ -169,7 +169,7 @@ def verify(runner, evidence, expected):
                     '"skipped_tests":[str(t) for t,_ in result.skipped][:100]}))\n'
                     'sys.exit(0)\n')
                 runner.run([str(directory / 'environment/bin/python'), '-I', str(script)],
-                           'full_regression', timeout=1800)
+                           'full_regression', timeout=plan.get('budgets', {}).get('regression_seconds', 1800))
                 counts = json.loads((directory / 'full-result.json').read_text())
                 return {'suite': 'unittest discover -s tests', 'disposable_installation': True,
                         **counts, 'status': 'passed' if counts['tests_run'] and not

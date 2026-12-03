@@ -20,7 +20,7 @@ def literal(node, depth=0):
     raise ValueError('dynamic expression')
 
 
-def analyze_python(text, source):
+def analyze_python(text, source, max_nodes=20000, max_entries=256):
     report = {'ok': True, 'source': source, 'interpreter': {'kind': 'python', 'supported': True},
               'constants': [], 'parameters': [], 'evidence': [], 'unresolved': [],
               'template_draft': None, 'requires_review': True,
@@ -43,8 +43,8 @@ def analyze_python(text, source):
     nodes = []
     for node in ast.walk(tree):
         nodes.append(node)
-        if len(nodes) > 20000:
-            raise ValueError('Python AST exceeds 20000 nodes')
+        if len(nodes) > max_nodes:
+            raise ValueError(f'Python AST exceeds {max_nodes} nodes')
     for node in tree.body:
         if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
             names = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -88,7 +88,7 @@ def analyze_python(text, source):
                                 'reason': 'wrapper control flow and generated command equivalence require explicit review'})
     # Bound report multiplication even for source containing many repeated literal fragments.
     for key in ('constants', 'parameters', 'evidence', 'unresolved'):
-        if len(report[key]) > 256:
-            report[key] = report[key][:256]
-            report['notes'].append(key + ' truncated to 256 entries')
+        if len(report[key]) > max_entries:
+            report[key] = report[key][:max_entries]
+            report['notes'].append(f'{key} truncated to {max_entries} entries')
     return report

@@ -51,7 +51,7 @@ def generate_bsub_content(job_name, args, input_file, g16_root_path, mem_limit_m
             parent_dir = "$PWD"
         content.append(f"export GAUSS_SCRDIR={parent_dir}/g16_scr_$LSB_JOBID")
     else:
-        content.append("export GAUSS_SCRDIR=/scratch/scr/$USER/$LSB_JOBID")
+        content.append(f"export GAUSS_SCRDIR={args.scratch_root}/$USER/$LSB_JOBID")
 
     content.append("mkdir -p $GAUSS_SCRDIR")
     content.append("")
@@ -105,9 +105,9 @@ def handle(request):
         raise ValueError('original local scratch export cannot represent spaces')
     stem = Path(name).stem
     args = SimpleNamespace(queue=p['queue'], nproc=p['cpus'], exclusive=p['exclusive'],
-        node=p['node'] or None, exclude_nodes=p['exclude_nodes'].split(',') if p['exclude_nodes'] else None)
+        scratch_root=p['scratch_root'], node=p['node'] or None, exclude_nodes=p['exclude_nodes'].split(',') if p['exclude_nodes'] else None)
     script = generate_bsub_content(stem, args, Path(request['remote_dir']) / name,
-        G16_VERSIONS[p['version']], local_scratch=p['local_scratch'], keep_scratch=p['keep_scratch'])
+        p['g16_root'] or G16_VERSIONS[p['version']], local_scratch=p['local_scratch'], keep_scratch=p['keep_scratch'])
     return {'script': script, 'input_files': [name] + p['dependencies'],
         'outputs': [stem + '.log', stem + '.chk'], 'resources': {'queue': p['queue'], 'cpus': p['cpus']}}
 

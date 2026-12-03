@@ -36,6 +36,10 @@ def execution_plan(local, target, migration, state, config, guard, verification=
                 'tool_profile': migration['target_effective_tool_profile'],
                 'minimum_python': metadata['minimum_python'],
                 'full_verification_required': bool(full), 'verification': verification}
+        from .preferences import upgrade_preferences
+        settings, sources = upgrade_preferences(config)
+        if any(key.startswith('upgrade.') for key in sources):
+            plan['budgets'] = settings['upgrade']
         preflight(plan)
         return {'available': True, 'plan': plan, 'review_token': digest(plan),
                 'requires_confirmation': True,

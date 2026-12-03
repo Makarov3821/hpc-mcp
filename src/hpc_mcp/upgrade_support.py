@@ -15,6 +15,11 @@ import time
 MARKER = '.hpc-mcp-upgrade.json'
 # Protocol 2 requires acceptance before reopening; v1 executors only checked dependencies.
 RECOVERY_PROTOCOL = 2
+UPGRADE_BUDGETS = {
+    'wait_seconds': (300, 0, 86400), 'reserve_bytes': (64 * 1024**2, 0, 2**50),
+    'install_seconds': (900, 1, 86400), 'probe_seconds': (120, 1, 86400),
+    'regression_seconds': (1800, 1, 604800),
+}
 PROTECTED_FDS = ()
 OFFICIAL = {'https://github.com/Makarov3821/hpc-mcp',
             'https://github.com/Makarov3821/hpc-mcp.git',
@@ -178,9 +183,16 @@ def validate_plan(envelope):
     required = {'schema_version', 'installation', 'environment', 'control_dir', 'source_commit',
                 'target_commit', 'target_metadata_sha256', 'origin', 'branch', 'python', 'git',
                 'states', 'configs', 'tool_profile', 'minimum_python', 'full_verification_required'}
-    if set(plan) - {'verification'} != required or type(plan['schema_version']) is not int \
+    if set(plan) - {'verification', 'budgets'} != required or type(plan['schema_version']) is not int \
             or type(plan['full_verification_required']) is not bool:
         raise UpgradeError('invalid_plan', 'Unsupported fields or invalid execution requirements.')
+    budgets = plan.get('budgets', {})
+    if not isinstance(budgets, dict) or set(budgets) - UPGRADE_BUDGETS.keys():
+        raise UpgradeError('invalid_plan', 'Unknown upgrade budget.')
+    for key, val in budgets.items():
+        _, low, high = UPGRADE_BUDGETS[key]
+        if type(val) is not int or not low <= val <= high:
+            raise UpgradeError('invalid_plan', f'Invalid upgrade budget {key}.')
     if plan.get('verification', 'quick') not in ('quick', 'full'):
         raise UpgradeError('invalid_plan', 'Verification must be quick or full.')
     import re

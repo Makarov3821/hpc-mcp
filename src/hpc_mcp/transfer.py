@@ -11,12 +11,15 @@ from .ssh import CommandResult, ssh_options
 
 
 class Transfer:
+    def __init__(self, config_path=None):
+        self.config_path = config_path
+
     def run(self, cluster: Cluster, local: Path, remote: str, download=False,
             patterns: list[str] | None = None, mode="filtered", excludes=None,
             checksum=None, compress=None, timeout=None, dry_run=False, resume=False,
             max_file_bytes=None, max_total_bytes=None, progress=None) -> CommandResult:
         args = ["rsync", "-rt", "--protect-args", "--no-links",
-                "--prune-empty-dirs", "-e", shlex.join(["ssh", *ssh_options(cluster)])]
+                "--prune-empty-dirs", "-e", shlex.join(["ssh", *ssh_options(cluster, self.config_path)])]
         if cluster.transfer_checksum if checksum is None else checksum:
             args.append("--checksum")
         if cluster.transfer_compress if compress is None else compress:

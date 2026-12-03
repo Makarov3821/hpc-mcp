@@ -9,7 +9,7 @@ hpc-mcp --version
 hpc-mcp version --json
 ```
 
-简要格式为 `hpc-mcp 0.1.1 (COMMIT, source, main, clean)`。JSON、MCP `server_version` 和 `settings_get.version` 使用同一结构：
+简要格式为 `hpc-mcp 0.1.2 (COMMIT, source, main, clean)`。JSON、MCP `server_version` 和 `settings_get.version` 使用同一结构：
 
 | 字段 | 含义 |
 | --- | --- |
